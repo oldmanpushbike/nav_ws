@@ -1,0 +1,35 @@
+# ROS / CMake generated files (including vendored SDK builds)
+build/
+install/
+log/
+cmake-build-*/
+
+# Local backups and large runtime map / point-cloud data
+/backups/
+/maps/
+/src/FAST_LIO_ROS2/PCD/
+/src/FAST_LIO_ROS2/Log/
+/src/FAST_LIO_LOCALIZATION2/PCD/
+/src/FAST_LIO_LOCALIZATION2/Log/
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor / OS files
+.vscode/
+.idea/
+.cache/
+*.swp
+.DS_Store
+
+# Local secrets (review tracked configuration files before publishing)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_ed25519

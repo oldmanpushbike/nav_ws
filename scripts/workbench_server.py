@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Local-only mapping workbench. Does not launch the robot command bridge."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+WS = Path(__file__).resolve().parents[1]
+MAPS = WS / 'maps'
+WEB = WS / 'web/workbench'
+
+
+class Workbench:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.processes = {}
+        self.mode = 'idle'
+        self.pending = None
+        self.error = ''
+        self.cloud = {'points': [], 'frame': '', 'stamp': 0, 'count': 0}
+        self.logs = MAPS / '.workbench/logs'
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.started = 0
+        self.telemetry = dict(trajectory=[], pose=None, odom_stamp=0, cloud_hz=0)
+        self.preview_cache = None
+        self.initial_pose_request = None
+        self.localization = dict(accepted=False, stamp=0, fitness=0)
+        self.navigation = dict(started=False, path=[], goal=None, stamp=0)
+        self.ros_commands = []
+        self.manual_deadline = 0.0
+        self.selected_map = ''
+        self.ground = None
+        self.result = ''
+        self.demo = False
+        pending = sorted((MAPS / '.workbench/pending').glob('*/scans.pcd'))
+        if pending:
+            self.pending = str(pending[0].relative_to(MAPS))
+            self.mode = 'pending'
+
+    def spawn(self, name, args):
+        log = (self.logs / (name + '.log')).open('w')
+        try:
+            p = subprocess.Popen(args, cwd=WS, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+        finally:
+            log.close()
+        self.processes[name] = p
+
+    def stop(self, name):
+        p = self.processes.get(name)
+        if p is None:
+            return
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGINT)
+            try:
+                p.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'{name} 未正常退出，请检查日志；未强杀以免丢失地图')
+        self.processes.pop(name, None)
+        if p.returncode not in (0, -signal.SIGINT):
+            raise RuntimeError(f'{name} 退出异常（{p.returncode}），请检查日志')
+
+    def relative_pcd(self, value):
+        path = (MAPS / value).resolve()
+        if not path.is_relative_to(MAPS.resolve()) or path.suffix.lower() != '.pcd' or not path.is_file():
+            raise ValueError('请选择 maps 目录下已有的 PCD')
+        return path
+
+    def status(self):
+        with self.lock:
+            files = [str(p.relative_to(MAPS)) for p in MAPS.rglob('*.pcd')
+                     if p.stat().st_size and '.workbench' not in p.parts]
+            processes = {name: {'pid': p.pid, 'returncode': p.poll()}
+                         for name, p in self.processes.items()}
+            logs = {}
+            for p in self.logs.glob('*.log'):
+                with p.open('rb') as f:
+                    f.seek(max(0, p.stat().st_size - 6000))
+                    logs[p.stem] = f.read().decode(errors='replace')
+            return dict(mode=self.mode, pending=self.pending, error=self.error,
+                        files=sorted(files), processes=processes, logs=logs,
+                        telemetry=self.telemetry, localization=self.localization,
+                        selected_map=self.selected_map, result=self.result, navigation=self.navigation,
+                        cloud={k: v for k, v in self.cloud.items() if k != 'points'})
+
+    def action(self, action, data):
+        with self.lock:
+            if action == 'start':
+                if self.demo:
+                    raise ValueError('--no-ros 为页面测试模式，禁止启动硬件进程')
+                if self.mode != 'idle':
+                    raise ValueError('请先完成当前任务或保存/丢弃待定地图')
+                # Refuse duplicate FAST-LIO/driver instances, including externally started ones.
+                for executable in ('fastlio_mapping', 'livox_ros_driver2_node'):
+                    result = subprocess.run(['pgrep', '-f', executable], capture_output=True)
+                    if result.returncode == 0:
+                        raise ValueError(f'检测到已有 {executable}，请先正常关闭')
+                import yaml
+                config = yaml.safe_load((WS / 'src/FAST_LIO_ROS2/config/mid360_nuc_mapping.yaml').read_text())
+                params = config['/**']['ros__parameters']
+                params['pcd_save']['pcd_save_en'] = True
+                params['pcd_save']['interval'] = -1
+                temp = MAPS / '.workbench/mapping.yaml'
+                temp.write_text(yaml.safe_dump(config))
+                (WS / 'src/FAST_LIO_ROS2/PCD').mkdir(exist_ok=True)
+                self.cloud = dict(points=[], frame='', stamp=0, count=0)
+                self.telemetry = dict(trajectory=[], pose=None, odom_stamp=0, cloud_hz=0)
+                self.error = ''
+                self.started = time.time()
+                try:
+                    self.spawn('livox', ['ros2', 'launch', 'livox_ros_driver2', 'msg_MID360s_launch.py'])
+                    # Run directly: ros2 launch otherwise escalates shutdown after
+                    # a short timeout, potentially interrupting large PCD writes.
+                    self.spawn('fastlio', ['ros2', 'run', 'fast_lio', 'fastlio_mapping',
+                                          '--ros-args', '--params-file', str(temp)])
+                except Exception:
+                    self.stop('livox')
+                    raise
+                self.mode = 'mapping'
+            elif action == 'finish':
+                if self.mode != 'mapping':
+                    raise ValueError('当前未建图')
+                self.mode = 'stopping'
+                threading.Thread(target=self.finish, daemon=True).start()
+            elif action in ('keep', 'discard'):
+                if self.mode != 'pending' or not self.pending:
+                    raise ValueError('没有待确认的地图')
+                path = MAPS / self.pending
+                if action == 'keep':
+                    target = MAPS / ('fastlio_' + path.parent.name)
+                    if target.exists():
+                        raise ValueError('归档目录已存在')
+                    shutil.move(str(path.parent), target)
+                else:
+                    shutil.rmtree(path.parent)
+                remaining = sorted((MAPS / '.workbench/pending').glob('*/scans.pcd'))
+                self.pending = str(remaining[0].relative_to(MAPS)) if remaining else None
+                self.mode = 'pending' if remaining else 'idle'
+            elif action == 'package':
+                if self.demo or self.mode != 'idle':
+                    raise ValueError('请结束当前任务；测试模式不允许生成地图包')
+                source = self.relative_pcd(data.get('file', ''))
+                resolution = float(data.get('resolution', .3))
+                radius = float(data.get('radius', .55))
+                if not .1 <= resolution <= .5 or not .2 <= radius <= 1.5:
+                    raise ValueError('分辨率范围 0.1–0.5m，半径范围 0.2–1.5m')
+                self.mode = 'processing'
+                self.error = ''
+                self.result = ''
+                def build_package():
+                    try:
+                        before = set(MAPS.glob('bundle_*'))
+                        self.spawn('package', ['python3', str(WS/'scripts/workbench_package.py'),
+                            str(source), '--resolution', str(resolution), '--radius', str(radius),
+                            '--domain', '72' if os.environ.get('ROS_DOMAIN_ID') == '71' else '71'])
+                        if self.processes['package'].wait() != 0:
+                            raise RuntimeError('地图包生成失败，请检查 package 日志和 bundle 目录日志')
+                        created = [p for p in set(MAPS.glob('bundle_*'))-before if (p/'bundle.json').exists()]
+                        if created:
+                            self.result = str(sorted(created)[-1].relative_to(MAPS))
+                    except Exception as exc:
+                        self.error = str(exc)
+                    finally:
+                        self.mode = 'idle'
+                threading.Thread(target=build_package, daemon=True).start()
+            elif action == 'level':
+                if self.demo or self.mode != 'idle':
+                    raise ValueError('当前任务未结束，或处于页面测试模式')
+                source = self.relative_pcd(data.get('file', ''))
+                ground = self.ground
+                if not ground or ground['key'] != (str(source), source.stat().st_mtime_ns):
+                    raise ValueError('请重新识别当前文件的地面候选')
+                index = int(data.get('candidate', -1))
+                if not 0 <= index < len(ground['candidates']):
+                    raise ValueError('无效地面候选')
+                self.mode = 'processing'
+                self.error = ''
+                self.result = ''
+                def apply_level():
+                    try:
+                        from workbench_ground import level
+                        self.result = level(source, ground['candidates'][index], MAPS)
+                    except Exception as exc:
+                        self.error = str(exc)
+                    finally:
+                        self.mode = 'idle'
+                threading.Thread(target=apply_level, daemon=True).start()
+            elif action == 'start_nav':
+                if self.demo or self.mode != 'localizing':
+                    raise ValueError('先启动配套地图的定位')
+                if self.navigation['started']:
+                    raise ValueError('导航软件已启动')
+                source = self.relative_pcd(self.selected_map)
+                import hashlib
+                manifest = json.loads(source.with_name('bundle.json').read_text())
+                with source.open('rb') as f:
+                    digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                if digest != manifest['localization_sha256']:
+                    raise ValueError('定位图已修改，与配套包不一致')
+                package = source.parent / manifest['navigation_package']
+                if not package.resolve().is_relative_to(source.parent.resolve()):
+                    raise ValueError('无效地图包路径')
+                for file in ('meta.yaml', 'layers.npz', 'octomap_msg.npz'):
+                    if not (package/file).is_file():
+                        raise ValueError('地图包不完整')
+                from ament_index_python.packages import get_package_share_directory, PackageNotFoundError
+                try:
+                    get_package_share_directory('rosbridge_server')
+                except PackageNotFoundError:
+                    raise ValueError('缺少网页通信依赖，请安装：sudo apt install ros-' +
+                                     os.environ.get('ROS_DISTRO', 'jazzy') + '-rosbridge-server')
+                for port in (8081, 9090):
+                    with socket.socket() as probe:
+                        try:
+                            probe.bind((os.environ.get('GO2W_WEB_BIND', '127.0.0.1'), port))
+                        except OSError:
+                            raise ValueError(f'端口 {port} 已被占用，请先关闭已有网页/rosbridge，避免重复导航栈')
+                try:
+                    self.spawn('navigation', ['ros2', 'launch', str(WS/'scripts/workbench_navigation.launch.py'),
+                        f'package_path:={package}', f"radius:={manifest['robot_radius']}", 'launch_web:=true', 'web_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1'),
+                        'rosbridge_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1')])
+                    deadline = time.monotonic() + 30
+                    while True:
+                        if self.processes['navigation'].poll() is not None:
+                            raise RuntimeError('导航启动失败，请检查 navigation 日志')
+                        try:
+                            for port in (8081, 9090):
+                                with socket.create_connection((os.environ.get('GO2W_WEB_BIND', '127.0.0.1') if os.environ.get('GO2W_WEB_BIND', '127.0.0.1') != '0.0.0.0' else '127.0.0.1', port), timeout=.3):
+                                    pass
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError('导航网页或 rosbridge 启动超时，请检查 navigation 日志')
+                            time.sleep(.2)
+                    self.spawn('cmd_bridge', ['ros2', 'run', 'go2w_cmd_bridge', 'go2w_cmd_bridge', '--ros-args',
+                        '-p', 'network_interface:=enp2s0', '-p', 'start_enabled:=false',
+                        '-p', 'cmd_timeout:=0.5', '-p', 'send_stopmove_on_disable:=true',
+                        '-p', 'max_vx:=0.7', '-p', 'max_vy:=0.5', '-p', 'max_vyaw:=0.9'])
+                except Exception:
+                    self.stop('cmd_bridge')
+                    self.stop('navigation')
+                    raise
+                self.navigation = dict(started=True, path=[], goal=None, stamp=0)
+            elif action == 'nav_goal':
+                if self.navigation.get('manual'):
+                    raise ValueError('请先停止手动控制，再规划路径')
+                if not self.navigation['started'] or self.mode != 'localizing':
+                    raise ValueError('请先启动导航软件')
+                values = [float(data.get(k, 0)) for k in ('x', 'y', 'z', 'yaw')]
+                if not all(math.isfinite(v) for v in values):
+                    raise ValueError('目标位姿必须为有限数值')
+                if not self.localization.get('accepted') or time.time()-self.localization.get('stamp', 0)>5:
+                    raise ValueError('请先取得有效定位')
+                self.navigation.update(path=[], goal=values, stamp=0)
+                self.ros_commands.append(('goal', values))
+            elif action == 'manual_enable':
+                if not self.navigation['started'] or self.mode != 'localizing':
+                    raise ValueError('请先启动定位与配套导航软件')
+                if self.processes.get('cmd_bridge') is None or self.processes['cmd_bridge'].poll() is not None:
+                    raise ValueError('机器人指令桥未运行')
+                self.manual_deadline = time.monotonic() + 3.0
+                self.navigation['manual'] = True
+                self.navigation['path'] = []
+                self.ros_commands.append(('manual', None))
+            elif action == 'manual_keepalive':
+                if not self.navigation.get('manual') or time.monotonic() >= self.manual_deadline:
+                    raise ValueError('手动授权已过期，请重新确认开启')
+                self.manual_deadline = time.monotonic() + 3.0
+            elif action == 'nav_execute':
+                if self.navigation.get('manual'):
+                    raise ValueError('请先停止手动控制，再重新规划自主路径')
+                if not self.navigation['started'] or not self.navigation['path']:
+                    raise ValueError('请先规划出路径')
+                if not self.localization.get('accepted') or time.time()-self.localization.get('stamp',0)>5:
+                    raise ValueError('定位未接受或已过期')
+                self.ros_commands.append(('execute', None))
+            elif action == 'nav_stop':
+                self.manual_deadline = 0.0
+                self.navigation['manual'] = False
+                self.ros_commands.append(('stop', None))
+            elif action == 'localize':
+                if self.demo or self.mode != 'idle':
+                    raise ValueError('请先结束当前任务；测试模式禁止启动定位')
+                import importlib.util
+                missing = [name for name in ('scipy', 'sensor_msgs_py', 'open3d')
+                           if importlib.util.find_spec(name) is None]
+                if missing:
+                    raise ValueError('定位依赖缺失：' + ', '.join(missing) + '；请安装后重启工作台')
+                source = self.relative_pcd(data.get('file', ''))
+                self.telemetry = dict(trajectory=[], pose=None, odom_stamp=0, cloud_hz=0)
+                self.cloud = dict(points=[], frame='', stamp=0, count=0)
+                self.selected_map = str(source.relative_to(MAPS))
+                if source.stat().st_size > 2_000_000_000:
+                    raise ValueError('定位 PCD 超过 2GB，先下采样后再用于定位')
+                self.localization = dict(accepted=False, stamp=0, fitness=0)
+                self.error = ''
+                import yaml
+                config = yaml.safe_load((WS / 'src/FAST_LIO_ROS2/config/mid360_nuc_mapping.yaml').read_text())
+                config['/**']['ros__parameters']['pcd_save']['pcd_save_en'] = False
+                temp = MAPS / '.workbench/localization_lio.yaml'
+                temp.write_text(yaml.safe_dump(config))
+                if any(subprocess.run(['pgrep', '-f', name], capture_output=True).returncode == 0
+                       for name in ('fastlio_mapping', 'livox_ros_driver2_node', 'global_localization.py')):
+                    raise ValueError('检测到已有 FAST-LIO，请先关闭')
+                try:
+                    self.spawn('livox', ['ros2', 'launch', 'livox_ros_driver2', 'msg_MID360s_launch.py'])
+                    self.spawn('fastlio', ['ros2', 'run', 'fast_lio', 'fastlio_mapping', '--ros-args', '--params-file', str(temp)])
+                    self.spawn('localization', ['python3', str(WS / 'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/global_localization.py'),
+                                               '--ros-args', '-p', f'pcd_map_path:={source}'])
+                    self.spawn('fusion', ['python3', str(WS/'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/transform_fusion.py')])
+                except Exception:
+                    for name in ('fusion', 'localization', 'fastlio', 'livox'):
+                        self.stop(name)
+                    raise
+                self.mode = 'localizing'
+            elif action == 'initialpose':
+                if self.mode != 'localizing' or not self.telemetry['pose'] or time.time()-self.telemetry['odom_stamp'] > 2:
+                    raise ValueError('请启动定位并等待实时里程计')
+                values = [float(data.get(k, 0)) for k in ('x', 'y', 'z', 'yaw')]
+                if not all(math.isfinite(v) for v in values):
+                    raise ValueError('位姿必须是有限数值')
+                self.initial_pose_request = values
+                self.localization = dict(accepted=False, stamp=0, fitness=0)
+            elif action == 'stop_localization':
+                if self.mode != 'localizing':
+                    raise ValueError('当前未启动定位')
+                self.ros_commands.append(('stop', None))
+                for name in ('cmd_bridge', 'navigation', 'fusion', 'localization', 'fastlio', 'livox'):
+                    self.stop(name)
+                self.navigation = dict(started=False, path=[], goal=None, stamp=0)
+                self.mode = 'idle'
+                self.initial_pose_request = None
+                self.localization = dict(accepted=False, stamp=0, fitness=0)
+            elif action == 'process':
+                if self.demo:
+                    raise ValueError('--no-ros 为页面测试模式，禁止处理地图')
+                if self.mode != 'idle':
+                    raise ValueError('请先结束当前任务')
+                source = self.relative_pcd(data.get('file', ''))
+                voxel = float(data.get('voxel', 0.05))
+                if not math.isfinite(voxel) or not 0.01 <= voxel <= 1:
+                    raise ValueError('下采样尺寸应为 0.01–1 米')
+                self.mode = 'processing'
+                self.error = ''
+                self.pending = None
+                threading.Thread(target=self.process, args=(source, voxel), daemon=True).start()
+            else:
+                raise ValueError('未知操作')
+
+    def finish(self):
+        try:
+            self.stop('fastlio')
+            source = WS / 'src/FAST_LIO_ROS2/PCD/scans.pcd'
+            if not source.is_file() or source.stat().st_mtime < self.started or source.stat().st_size == 0:
+                raise RuntimeError('未生成本次 PCD，请检查雷达数据和 FAST-LIO 日志')
+            target = MAPS / '.workbench/pending' / time.strftime('%Y%m%d_%H%M%S') / 'scans.pcd'
+            target.parent.mkdir(parents=True)
+            shutil.copy2(source, target)
+            with self.lock:
+                self.pending = str(target.relative_to(MAPS))
+                self.mode = 'pending'
+        except Exception as exc:
+            with self.lock:
+                self.error = str(exc)
+                self.mode = 'idle' if 'fastlio' not in self.processes else 'mapping'
+        finally:
+            try:
+                self.stop('livox')
+            except Exception as exc:
+                self.error = str(exc)
+
+    def process(self, source, voxel):
+        try:
+            self.spawn('processing', ['python3', str(WS / 'scripts/workbench_process.py'),
+                                       str(source), str(voxel)])
+            if self.processes['processing'].wait() != 0:
+                raise RuntimeError('PCD 处理失败，请查看 processing 日志')
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            with self.lock:
+                self.mode = 'idle'
+
+
+def ros_cloud(state):
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
+    from sensor_msgs.msg import PointCloud2
+    from nav_msgs.msg import Odometry, Path as RosPath
+    from geometry_msgs.msg import PoseWithCovarianceStamped, PointStamped, PoseStamped
+    from std_msgs.msg import String, Bool
+    from scipy.spatial.transform import Rotation
+    import numpy as np
+    from sensor_msgs_py import point_cloud2
+    rclpy.init()
+    node = rclpy.create_node('go2w_workbench_cloud')
+    last = 0
+    goal_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    start_pub = node.create_publisher(PointStamped, '/start_point', goal_qos)
+    goal_pub = node.create_publisher(PoseStamped, '/goal_pose', goal_qos)
+    goal_point_pub = node.create_publisher(PointStamped, '/goal_point', goal_qos)
+    execute_pub = node.create_publisher(Bool, '/start_navigation', 10)
+    stop_pub = node.create_publisher(Bool, '/stop_navigation', 10)
+    enable_pub = node.create_publisher(Bool, '/go2w_cmd_enable', 10)
+    heartbeat_pub = node.create_publisher(Bool, '/go2w_control_heartbeat', 10)
+    workbench_auto_authorized = False
+    def nav_commands():
+        nonlocal workbench_auto_authorized
+        with state.lock:
+            commands = state.ros_commands[:]
+            state.ros_commands.clear()
+            if state.navigation.get('manual') and time.monotonic() >= state.manual_deadline:
+                state.navigation['manual'] = False
+                commands = [('stop', None)]
+                state.error = '手动控制授权超时，已请求停止并禁用桥' 
+            pose = state.telemetry['pose']
+            loc = state.localization.copy()
+        for command, values in commands:
+            if command == 'stop':
+                workbench_auto_authorized = False
+                stop_pub.publish(Bool(data=True))
+                enable_pub.publish(Bool(data=False))
+            elif command == 'manual':
+                workbench_auto_authorized = False
+                stop_pub.publish(Bool(data=True))
+                enable_pub.publish(Bool(data=True))
+            elif command == 'execute':
+                workbench_auto_authorized = True
+                heartbeat_pub.publish(Bool(data=True))
+                enable_pub.publish(Bool(data=True))
+                execute_pub.publish(Bool(data=True))
+            elif command == 'goal':
+                workbench_auto_authorized = False
+                stop_pub.publish(Bool(data=True))
+                enable_pub.publish(Bool(data=False))
+                if not pose or not loc.get('transform'):
+                    state.error = '无法获取地图下的当前位姿'
+                    continue
+                transform = np.asarray(loc['transform'])
+                xyz = (transform @ np.array([*pose['position'], 1]))[:3]
+                start = PointStamped()
+                start.header.frame_id = 'map'
+                start.header.stamp = node.get_clock().now().to_msg()
+                start.point.x, start.point.y, start.point.z = map(float, xyz)
+                goal = PoseStamped()
+                goal.header = start.header
+                goal.pose.position.x, goal.pose.position.y, goal.pose.position.z = values[:3]
+                q = Rotation.from_euler('z', values[3], degrees=True).as_quat()
+                goal.pose.orientation.x, goal.pose.orientation.y, goal.pose.orientation.z, goal.pose.orientation.w = map(float,q)
+                target = PointStamped()
+                target.header = goal.header
+                target.point.x, target.point.y, target.point.z = values[:3]
+                start_pub.publish(start)
+                goal_point_pub.publish(target)
+                goal_pub.publish(goal)
+        if workbench_auto_authorized:
+            if not loc.get('accepted') or time.time() - loc.get('stamp', 0) > 5:
+                workbench_auto_authorized = False
+                stop_pub.publish(Bool(data=True))
+                enable_pub.publish(Bool(data=False))
+                state.error = '定位状态失效，已请求停止并禁用桥'
+            else:
+                heartbeat_pub.publish(Bool(data=True))
+        elif state.navigation.get('manual'):
+            heartbeat_pub.publish(Bool(data=True))
+    def planned_path(msg):
+        with state.lock:
+            if state.navigation['started'] and state.navigation['goal'] is not None:
+                state.navigation.update(path=[[p.pose.position.x,p.pose.position.y,p.pose.position.z] for p in msg.poses], stamp=time.time())
+    # Volatile subscription avoids executing a latched path from a previous session.
+    node.create_subscription(RosPath, '/planned_path', planned_path, 10)
+    node.create_timer(.1, nav_commands)
+    initial_pub = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
+
+    def initial_pose():
+        with state.lock:
+            request = state.initial_pose_request
+            pose = state.telemetry['pose']
+            state.initial_pose_request = None
+        if request is None or pose is None:
+            return
+        from scipy.spatial.transform import Rotation
+        x, y, z, yaw = request
+        desired = np.eye(4)
+        desired[:3, :3] = Rotation.from_euler('z', yaw, degrees=True).as_matrix()
+        desired[:3, 3] = [x, y, z]
+        odom = np.eye(4)
+        odom[:3, :3] = Rotation.from_quat(pose['quaternion']).as_matrix()
+        odom[:3, 3] = pose['position']
+        # The existing localization node consumes map<-odom, not map<-body.
+        correction = desired @ np.linalg.inv(odom)
+        q = Rotation.from_matrix(correction[:3, :3]).as_quat()
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = node.get_clock().now().to_msg()
+        msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = map(float, correction[:3,3])
+        msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = map(float, q)
+        initial_pub.publish(msg)
+
+    def localization_status(msg):
+        try:
+            with state.lock:
+                state.localization = json.loads(msg.data)
+        except (ValueError, TypeError):
+            pass
+    node.create_subscription(String, '/workbench/localization_status', localization_status, 10)
+    node.create_timer(0.1, initial_pose)
+
+    def receive(msg):
+        nonlocal last
+        now = time.time()
+        if now - last < 0.3:
+            return
+        elapsed = now - last if last else 0
+        last = now
+        points = point_cloud2.read_points_numpy(msg, field_names=('x', 'y', 'z'), skip_nans=True)
+        step = max(1, math.ceil(len(points) / 6000))
+        sampled = points[::step]
+        import numpy as np
+        sampled = sampled[np.isfinite(sampled).all(axis=1)]
+        with state.lock:
+            state.cloud = dict(points=sampled.tolist(), count=len(points), frame=msg.header.frame_id, stamp=now)
+            state.telemetry['cloud_hz'] = round(1 / elapsed, 1) if elapsed else 0
+
+    def odometry(msg):
+        p, q, v = msg.pose.pose.position, msg.pose.pose.orientation, msg.twist.twist.linear
+        xyz = [p.x, p.y, p.z]
+        values = xyz + [q.x, q.y, q.z, q.w, v.x, v.y, v.z]
+        if not all(math.isfinite(n) for n in values):
+            return
+        with state.lock:
+            trajectory = state.telemetry['trajectory']
+            if not trajectory or sum((a-b)**2 for a,b in zip(xyz, trajectory[-1])) > 0.0025:
+                trajectory.append(xyz)
+                if len(trajectory) > 5000:
+                    del trajectory[0]
+            state.telemetry.update(pose=dict(position=xyz, quaternion=[q.x,q.y,q.z,q.w],
+                                            speed=math.sqrt(v.x**2+v.y**2+v.z**2),
+                                            frame=msg.header.frame_id), odom_stamp=time.time())
+
+    node.create_subscription(Odometry, '/Odometry', odometry, qos_profile_sensor_data)
+    node.create_subscription(PointCloud2, '/cloud_registered', receive, qos_profile_sensor_data)
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def local_host(self):
+        host = urlparse('http://' + self.headers.get('Host', '')).hostname
+        return host in ('localhost', '127.0.0.1')
+
+    def reply(self, code, payload):
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if not self.local_host():
+            return self.reply(403, {'error': '仅允许 localhost / 127.0.0.1'})
+        path = urlparse(self.path).path
+        if path == '/api/status':
+            return self.reply(200, self.server.state.status())
+        if path == '/api/layers':
+            try:
+                from urllib.parse import parse_qs
+                import numpy as np
+                source = self.server.state.relative_pcd(parse_qs(urlparse(self.path).query).get('file', [''])[0])
+                root = source.parent
+                if source.name != 'localization.pcd' or not (root/'bundle.json').is_file():
+                    raise ValueError('请选中已生成 bundle 中的 localization.pcd')
+                layers = {}
+                with np.load(root/'navigation/layers.npz', allow_pickle=False) as data:
+                    for name in ('preblocked', 'traversable', 'risk'):
+                        points = data[name+'_points'].reshape(-1, 3)
+                        layers[name] = dict(count=len(points), points=points[::max(1, math.ceil(len(points)/50000))].tolist())
+                with np.load(root/'occupied_preview.npz', allow_pickle=False) as data:
+                    points = data['points'].reshape(-1,3)
+                    layers['occupied'] = dict(count=len(points), points=points[::max(1, math.ceil(len(points)/50000))].tolist())
+                return self.reply(200, dict(layers=layers, metadata=json.loads((root/'bundle.json').read_text())))
+            except Exception as exc:
+                return self.reply(400, {'error': str(exc)})
+        if path == '/api/ground':
+            try:
+                from urllib.parse import parse_qs
+                from workbench_ground import propose
+                if self.server.state.mode != 'idle':
+                    raise ValueError('请先结束当前任务')
+                source = self.server.state.relative_pcd(parse_qs(urlparse(self.path).query).get('file', [''])[0])
+                key = (str(source), source.stat().st_mtime_ns)
+                candidates = propose(source)
+                self.server.state.ground = dict(key=key, candidates=candidates)
+                return self.reply(200, {'candidates': candidates})
+            except Exception as exc:
+                return self.reply(400, {'error': str(exc)})
+        if path == '/api/preview':
+            try:
+                from urllib.parse import parse_qs
+                value = parse_qs(urlparse(self.path).query).get('file', [''])[0]
+                source = self.server.state.relative_pcd(value)
+                key = (str(source), source.stat().st_mtime_ns)
+                cached = self.server.state.preview_cache
+                if cached and cached[0] == key:
+                    return self.reply(200, cached[1])
+                import open3d as o3d
+                import numpy as np
+                cloud = o3d.io.read_point_cloud(str(source))
+                points = np.asarray(cloud.points)
+                points = points[np.isfinite(points).all(axis=1)]
+                if not len(points):
+                    raise ValueError('点云为空')
+                result = dict(points=points[::max(1, math.ceil(len(points)/100000))].tolist(),
+                              count=len(points), min=points.min(axis=0).tolist(),
+                              max=points.max(axis=0).tolist(), file=value)
+                self.server.state.preview_cache = (key, result)
+                return self.reply(200, result)
+            except Exception as exc:
+                return self.reply(400, {'error': str(exc)})
+        if path == '/api/cloud':
+            with self.server.state.lock:
+                cloud = self.server.state.cloud
+            return self.reply(200, cloud)
+        if path.startswith('/vendor/'):
+            file = WS / 'src/jie_3d_nav/jie_octomap/web' / path.lstrip('/')
+            root = WS / 'src/jie_3d_nav/jie_octomap/web/vendor'
+        else:
+            root = WEB
+            file = WEB / ('index.html' if path == '/' else path.lstrip('/'))
+        if not file.resolve().is_relative_to(root.resolve()) or not file.is_file():
+            return self.reply(404, {'error': 'not found'})
+        import mimetypes
+        self.send_response(200)
+        self.send_header('Content-Type', mimetypes.guess_type(file)[0] or 'application/octet-stream')
+        self.end_headers()
+        self.wfile.write(file.read_bytes())
+
+    def do_POST(self):
+        # Local-only API: reject browser cross-origin requests and non-JSON forms.
+        origin = self.headers.get('Origin')
+        if not self.local_host() or (origin and origin != 'http://' + self.headers.get('Host', '')) or not self.headers.get('Content-Type', '').startswith('application/json'):
+            return self.reply(403, {'error': '仅允许同源 JSON 请求'})
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 4096:
+                raise ValueError('无效请求长度')
+            data = json.loads(self.rfile.read(size))
+            if urlparse(self.path).path != '/api/action':
+                return self.reply(404, {'error': 'not found'})
+            self.server.state.action(data.get('action'), data)
+            self.reply(200, {'ok': True})
+        except Exception as exc:
+            self.reply(400, {'error': str(exc)})
+
+    def log_message(self, *_):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=8090)
+    parser.add_argument('--no-ros', action='store_true', help='仅测试网页，不订阅点云')
+    args = parser.parse_args()
+    state = Workbench()
+    state.demo = args.no_ros
+    if not args.no_ros:
+        def subscribe():
+            try:
+                ros_cloud(state)
+            except Exception as exc:
+                state.error = f'点云订阅失败: {exc}'
+        threading.Thread(target=subscribe, daemon=True).start()
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    server.state = state
+    print(f'工作台: http://127.0.0.1:{args.port}', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        for name in list(state.processes):
+            try:
+                state.stop(name)
+            except Exception as exc:
+                print(exc, flush=True)
+
+
+if __name__ == '__main__':
+    main()
