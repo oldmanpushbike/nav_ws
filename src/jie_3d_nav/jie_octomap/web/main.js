@@ -3,6 +3,7 @@ import { OrbitControls } from "./vendor/jsm/controls/OrbitControls.js";
 import { createRosbridgeDecoder } from "./rosbridge_decoder.js";
 import { attachControlAuthorization } from "./control_authorization.js";
 let detachAuthorization = null;
+let speedLimitTopic = null;
 
 const ROSLIB = window.ROSLIB;
 if (!ROSLIB) {
@@ -408,7 +409,7 @@ function setPreblockedPoints(marker) {
     return;
   }
 
-  preblockedPointsObject = makeVoxelGroup(marker, 0x4d83ff, 0.92, 1.0).group;
+  preblockedPointsObject = makeVoxelGroup(marker, 0xff4d1a, 0.92, 1.0).group;
   scene.add(preblockedPointsObject);
   preblockedPointsObject.visible = togglePreblocked.checked;
 }
@@ -488,9 +489,9 @@ function setRiskPoints(msg) {
     const mesh = new THREE.Mesh(
       new THREE.BoxGeometry(scale, scale, scale),
       new THREE.MeshStandardMaterial({
-        color: 0x2659ff,
+        color: 0xb44dff,
         transparent: true,
-        opacity: alpha,
+        opacity: alpha * 0.55,
         roughness: 0.38,
         metalness: 0.03,
       }),
@@ -1485,6 +1486,11 @@ function connectRosbridge(url = wsInput.value.trim(), manual = false) {
       messageType: "geometry_msgs/PoseWithCovarianceStamped",
     });
 
+    speedLimitTopic = new ROSLIB.Topic({
+      ros,
+      name: "/nav_speed_limit",
+      messageType: "std_msgs/Float32MultiArray",
+    });
     detachAuthorization = attachControlAuthorization(ros, ROSLIB, () => {
       stopPathTrackingForManualMotion();
       publishZeroVelocity();
@@ -1752,3 +1758,85 @@ function animate() {
 window.setInterval(updateRelocalizationStatus, 1000);
 
 animate();
+
+// ---- 导航速度上限 ----
+const navSpeedSlider = document.getElementById("nav-speed-slider");
+const navTurnSlider = document.getElementById("nav-turn-slider");
+const navSpeedValue = document.getElementById("nav-speed-value");
+const navTurnValue = document.getElementById("nav-turn-value");
+const applyNavSpeedBtn = document.getElementById("apply-nav-speed-btn");
+const navSpeedStatus = document.getElementById("nav-speed-status");
+
+function updateNavSpeedLabels() {
+  if (navSpeedValue && navSpeedSlider) {
+    navSpeedValue.textContent = (navSpeedSlider.value / 100).toFixed(2);
+  }
+  if (navTurnValue && navTurnSlider) {
+    navTurnValue.textContent = (navTurnSlider.value / 100).toFixed(2);
+  }
+}
+if (navSpeedSlider) navSpeedSlider.addEventListener("input", updateNavSpeedLabels);
+if (navTurnSlider) navTurnSlider.addEventListener("input", updateNavSpeedLabels);
+updateNavSpeedLabels();
+
+if (applyNavSpeedBtn) {
+  applyNavSpeedBtn.addEventListener("click", () => {
+    if (!ros || !ros.isConnected || !speedLimitTopic) {
+      if (navSpeedStatus) navSpeedStatus.textContent = "未连接到 rosbridge";
+      return;
+    }
+    const linear = navSpeedSlider.value / 100;
+    const angular = navTurnSlider.value / 100;
+    speedLimitTopic.publish(new ROSLIB.Message({
+      layout: { dim: [], data_offset: 0 },
+      data: [linear, angular],
+    }));
+    if (navSpeedStatus) {
+      navSpeedStatus.textContent = `已下发：线速度 ${linear.toFixed(2)} m/s，角速度 ${angular.toFixed(2)} rad/s`;
+    }
+  });
+}
+
+// ---- 碰撞半径运行时调节（通过 rosapi 设置规划器参数） ----
+const robotRadiusSlider = document.getElementById("robot-radius-slider");
+const robotRadiusValue = document.getElementById("robot-radius-value");
+const applyRadiusBtn = document.getElementById("apply-radius-btn");
+const robotRadiusStatus = document.getElementById("robot-radius-status");
+
+function updateRadiusLabel() {
+  if (robotRadiusValue && robotRadiusSlider) {
+    robotRadiusValue.textContent = (robotRadiusSlider.value / 100).toFixed(2);
+  }
+}
+if (robotRadiusSlider) robotRadiusSlider.addEventListener("input", updateRadiusLabel);
+updateRadiusLabel();
+
+if (applyRadiusBtn) {
+  applyRadiusBtn.addEventListener("click", () => {
+    if (!ros || !ros.isConnected) {
+      if (robotRadiusStatus) robotRadiusStatus.textContent = "未连接到 rosbridge";
+      return;
+    }
+    const value = (robotRadiusSlider.value / 100).toFixed(2);
+    // rosapi/set_param 用 dict 传参：{node: ..., name: ..., value: ...}
+    const setParam = new ROSLIB.Service({
+      ros,
+      name: "/rosapi/set_param",
+      serviceType: "rosapi/SetParam",
+    });
+    const request = new ROSLIB.ServiceRequest({
+      node: "/jie_path_node",
+      name: "robot_radius",
+      value: value,
+    });
+    setParam.callService(request, (result) => {
+      if (robotRadiusStatus) {
+        robotRadiusStatus.textContent = `已请求设置 robot_radius = ${value} m`;
+      }
+    }, (err) => {
+      if (robotRadiusStatus) {
+        robotRadiusStatus.textContent = `设置失败：${err || "rosapi 未启动"}`;
+      }
+    });
+  });
+}

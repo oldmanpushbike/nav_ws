@@ -472,9 +472,9 @@ class MapViewerWindow(QWidget):
     _ROBOT_DISPLAY_Z_OFFSET = -0.3
     _LAYER_STYLE = {
         "occupied": ((0.95, 0.45, 0.15), 1.0, "占据"),
-        "preblocked": ((0.15, 0.35, 1.0), 1.0, "禁行"),
+        "preblocked": ((1.0, 0.10, 0.10), 1.0, "禁行"),
         "traversable": ((0.20, 0.95, 0.55), 0.30, "可通行"),
-        "risk": ((0.15, 0.35, 1.0), 0.55, "风险代价"),
+        "risk": ((0.85, 0.45, 1.0), 0.55, "风险代价"),
     }
 
     def __init__(self) -> None:

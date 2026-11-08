@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 
 import copy
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+try:
+    from .automatic_relocalization import search, acceptable, consistent
+except ImportError:
+    from automatic_relocalization import search, acceptable, consistent
 import threading
 import time
 
@@ -26,7 +32,15 @@ class FastLIOLocalization(Node):
         self.T_map_to_odom = np.eye(4)
         self.cur_odom = None
         self.cur_scan = None
+        self.scan_window = deque(maxlen=8)
         self.initialized = False
+        self.auto_pool = ThreadPoolExecutor(max_workers=1)
+        self.auto_future = None
+        self.auto_candidate = None
+        self.auto_confirmations = 0
+        self.auto_last_attempt = 0.0
+        self.auto_target = None
+        self.tracking_failures = 0
         self.last_fitness = 0.0
         self.last_localization_stamp = 0.0
         self.scan_received_at = 0.0
@@ -35,6 +49,12 @@ class FastLIOLocalization(Node):
         self.declare_parameters(
             namespace="",
             parameters=[
+                ("automatic_initialization", False),
+                ("correspondence_distance", 0.25),
+                ("max_inlier_rmse", 0.2),
+                ("min_correspondences", 100),
+                ("max_correction_translation", 0.5),
+                ("max_correction_angle_deg", 10.0),
                 ("map_voxel_size", 0.4),
                 ("scan_voxel_size", 0.1),
                 ("freq_localization", 0.5),
@@ -88,16 +108,16 @@ class FastLIOLocalization(Node):
         return point_cloud2.read_points_numpy(
             pc_msg, field_names=('x', 'y', 'z'), skip_nans=True)
     
-    def registration_at_scale(self, scan, map, initial, scale):
+    def registration_at_scale(self, scan, map, initial, scale, max_iteration=None):
         result_icp = o3d.pipelines.registration.registration_icp(
         self.voxel_down_sample(scan, self.get_parameter("scan_voxel_size").value * scale),
         self.voxel_down_sample(map, self.get_parameter("map_voxel_size").value * scale),
-        1.0 * scale,
+        self.get_parameter('correspondence_distance').value * scale,
         initial,
         o3d.pipelines.registration.TransformationEstimationPointToPoint(),
-        o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=20),
+        o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=max_iteration if max_iteration is not None else 20),
         )
-        return result_icp.transformation, result_icp.fitness
+        return result_icp
             
     def inverse_se3(self, trans):
         trans_inverse = np.eye(4)
@@ -142,27 +162,40 @@ class FastLIOLocalization(Node):
     def global_localization(self, pose_estimation):
         if (time.monotonic() - self.scan_received_at > 2.0 or
                 time.monotonic() - self.odom_received_at > 2.0):
+            if self.get_parameter('automatic_initialization').value:
+                self.initialized = False
+                self.auto_candidate = None
+                self.auto_confirmations = 0
             self.pub_status.publish(String(data=json.dumps(dict(
                 accepted=False, fitness=0, stamp=time.time(), reason='雷达点云或里程计已中断'))))
             return
         scan_tobe_mapped = copy.copy(self.cur_scan)
         global_map_in_FOV = self.crop_global_map_in_FOV(pose_estimation)
         if len(scan_tobe_mapped.points) < 30 or len(global_map_in_FOV.points) < 30:
+            if self.get_parameter('automatic_initialization').value:
+                self.initialized = False
+                self.auto_candidate = None
+                self.auto_confirmations = 0
             self.pub_status.publish(String(data=json.dumps(dict(
                 accepted=False, fitness=0, stamp=time.time(), reason='有效点数不足'))))
             return
         
         # Coarse-to-fine ICP: the fine registration must start from the
         # coarse result, not from the original possibly rough initial pose.
-        coarse_transform, coarse_fitness = self.registration_at_scale(
-            scan_tobe_mapped, global_map_in_FOV, initial=pose_estimation, scale=5)
-        transformation, fitness = self.registration_at_scale(
-            scan_tobe_mapped, global_map_in_FOV, initial=coarse_transform, scale=1)
+        coarse = self.registration_at_scale(
+            scan_tobe_mapped, global_map_in_FOV, initial=pose_estimation, scale=5, max_iteration=40)
+        fine = self.registration_at_scale(
+            scan_tobe_mapped, global_map_in_FOV, initial=coarse.transformation, scale=1, max_iteration=100)
+        transformation, fitness = fine.transformation, fine.fitness
+        delta = self.inverse_se3(pose_estimation) @ transformation
+        translation_jump = float(np.linalg.norm(delta[:3, 3]))
+        angle_jump = float(np.degrees(np.arccos(np.clip(
+            (np.trace(delta[:3, :3]) - 1) / 2, -1, 1))))
         self.last_fitness = float(fitness)
         self.last_localization_stamp = time.time()
         threshold = self.get_parameter("localization_threshold").value
         self.get_logger().info(
-            f"ICP localization coarse={coarse_fitness:.3f} fine={fitness:.3f} threshold={threshold:.3f}")
+            f"ICP coarse={coarse.fitness:.3f} fine={fitness:.3f} rmse={fine.inlier_rmse:.3f}")
         self.pub_status.publish(String(data=json.dumps(dict(
             accepted=bool(fitness > threshold), fitness=float(fitness),
             threshold=float(threshold), stamp=time.time(),
@@ -173,6 +206,7 @@ class FastLIOLocalization(Node):
         else:
             self.get_logger().warn(
                 f"Localization rejected: fitness={fitness:.3f} < threshold={threshold:.3f}")
+
 
     def voxel_down_sample(self, pcd, voxel_size):
         # print(pcd)
@@ -196,12 +230,14 @@ class FastLIOLocalization(Node):
         self.scan_received_at = time.monotonic()
         self.cur_scan = o3d.geometry.PointCloud()
         self.cur_scan.points = o3d.utility.Vector3dVector(pc)
+        self.scan_window.append(pc)
         self.publish_point_cloud(self.pub_pc_in_map, msg.header, pc)
         
     def initialize_global_map(self): #, pc_msg):
         # self.global_map = o3d.geometry.PointCloud()
         # self.global_map.points = o3d.utility.Vector3dVector(self.msg_to_array(pc_msg)[:, :3])
         self.global_map = o3d.io.read_point_cloud(self.get_parameter("pcd_map_path").value)
+        self.auto_dense_map = self.global_map.voxel_down_sample(0.15)
         self.global_map = self.voxel_down_sample(self.global_map, self.get_parameter("map_voxel_size").value)
         if len(self.global_map.points) < 30:
             raise ValueError('定位地图为空或有效点数不足')
@@ -209,11 +245,12 @@ class FastLIOLocalization(Node):
         self.get_logger().info("Global map received.")
 
     def cb_initialize_pose(self, msg):
+        """上游逻辑恢复：initial pose 直接作为 map->odom 初值。"""
         initial_pose = self.pose_to_mat(msg.pose.pose)
         self.initialized = True
         self.get_logger().info(
             "Initial pose received; waiting for ICP acceptance before treating localization as valid.")
-        
+
         self.T_map_to_odom = initial_pose
         if self.cur_scan is not None and self.cur_odom is not None:
             self.global_localization(initial_pose)
@@ -230,7 +267,62 @@ class FastLIOLocalization(Node):
         odom_msg.header.frame_id = "map"
         self.pub_map_to_odom.publish(odom_msg)
 
+    def automatic_initialization_tick(self):
+        def status(reason, **extra):
+            self.pub_status.publish(String(data=json.dumps(dict(
+                accepted=False, fitness=0, stamp=time.time(), reason=reason, **extra))))
+        fresh = (time.monotonic() - self.scan_received_at < 2 and
+                 time.monotonic() - self.odom_received_at < 2)
+        if not fresh or self.cur_scan is None:
+            status('等待新鲜雷达扫描和里程计，运动授权应保持禁用')
+            self.auto_candidate = None
+            self.auto_confirmations = 0
+            return
+        if self.auto_future is not None:
+            if not self.auto_future.done():
+                status('全图特征搜索中，尚未定位')
+                return
+            future, self.auto_future = self.auto_future, None
+            try:
+                candidate, scan_time = future.result()
+                if time.monotonic() - scan_time > 20 or not acceptable(candidate):
+                    self.auto_candidate = None
+                    self.auto_confirmations = 0
+                    status('自动定位候选被拒绝', candidate_fitness=candidate['fitness'], rmse=candidate['rmse'])
+                    return
+                t = candidate['transform']
+                self.auto_confirmations = (self.auto_confirmations + 1
+                    if self.auto_candidate is not None and consistent(self.auto_candidate, t) else 1)
+                self.auto_candidate = t
+                status('自动定位候选验证中（实验功能）', confirmations=self.auto_confirmations,
+                       candidate_fitness=candidate['fitness'], rmse=candidate['rmse'])
+                if self.auto_confirmations >= 1:
+                    self.T_map_to_odom = t
+                    self.initialized = True
+                    # Run normal tracking on a current scan before publishing a transform.
+                    self.global_localization(t)
+            except Exception as exc:
+                self.auto_candidate = None
+                self.auto_confirmations = 0
+                status('自动定位搜索失败：' + str(exc))
+            return
+        if time.monotonic() - self.auto_last_attempt < 5:
+            return
+        self.auto_last_attempt = time.monotonic()
+        scan = o3d.geometry.PointCloud()
+        scan.points = o3d.utility.Vector3dVector(np.vstack(list(self.scan_window)))
+        scan_time = self.scan_received_at
+        def run():
+            if self.auto_target is None:
+                self.auto_target = self.global_map
+            return search(scan, self.auto_target, dense_target=self.auto_dense_map), scan_time
+        self.auto_future = self.auto_pool.submit(run)
+        status('开始全图特征搜索，不发布运动命令')
+
     def localisation_timer_callback(self):
+        if not self.initialized and self.get_parameter('automatic_initialization').value:
+            self.automatic_initialization_tick()
+            return
         if not self.initialized:
             self.get_logger().info("Waiting for initial pose...")
             return

@@ -18,7 +18,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('source', type=Path)
     parser.add_argument('--resolution', type=float, default=0.2)
-    parser.add_argument('--radius', type=float, default=0.55)
+    parser.add_argument('--radius', type=float, default=0.25)
+    parser.add_argument('--nav-height', type=float, default=1.5,
+                        help='导航层保留高度（相对地面，米）；天花板/桌面不进导航图，定位图不受影响')
     parser.add_argument('--domain', type=int, default=71)
     args = parser.parse_args()
     live_domain = int(os.environ.get('ROS_DOMAIN_ID', '30'))
@@ -72,11 +74,20 @@ def main():
             shutil.copy2(args.source.with_name('processing.json'), out/'source_processing.json')
         spawn('octo_planner/jie_path_node', dict(robot_radius=args.radius, require_ground_support='true',
               strict_direct_ground_support='false', ground_support_depth_cells=1,
-              ground_support_xy_radius_cells=1, preblocked_costmap_weight=2.5, map_id=out.name))
+              ground_support_xy_radius_cells=1, preblocked_costmap_weight=2.5, map_id=out.name,
+              navigation_max_height=1.5, step_free_cells=1, step_cost_cells=2,
+              step_blocked_cells=3, min_region_cells=4,
+              step_penalty_weight=2.0, step_penalty_radius=1,
+              wall_cost_max=8.0, wall_cost_falloff=1.8,
+              turn_penalty_weight=6.0))
         spawn('jie_octomap/map_package_manager', {})
         spawn('jie_octomap/octomap_to_occupied_markers_node', {})
+        # Navigation occupancy layer is cropped to a floor-relative height band so
+        # ceilings / table tops cannot become traversable candidates. The
+        # localization PCD is copied untouched above.
         spawn('jie_octomap/pcd_to_octomap_node', dict(pcd_file=out/'localization.pcd', resolution=args.resolution,
-              min_points_per_voxel=1, min_cluster_voxels=1, output_bt=out/'map.bt'))
+              min_points_per_voxel=1, min_cluster_voxels=1, output_bt=out/'map.bt',
+              auto_crop_by_height='true', floor_z=0.0, navigation_max_height=args.nav_height))
         meta_client = node.create_client(GetNavigationMapMeta, '/jie_path_node/get_meta')
         save_client = node.create_client(SaveNavigationMapPackage, '/map_package_manager/save_package')
         deadline = time.monotonic()+600

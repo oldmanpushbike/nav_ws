@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <limits>
@@ -13,6 +14,7 @@
 #include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/float32_multi_array.hpp"
 #include "tf2/utils.h"
 #if __has_include("tf2_geometry_msgs/tf2_geometry_msgs.hpp")
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
@@ -58,6 +60,16 @@ public:
     declare_parameter<int>("tracking_debug_view_size_px", 640);
     declare_parameter<double>("tracking_debug_view_pixels_per_meter", 80.0);
     declare_parameter<double>("tracking_debug_view_frequency", 10.0);
+    declare_parameter<bool>("require_localization_valid", false);
+    declare_parameter<double>("localization_timeout", 1.5);
+    declare_parameter<double>("localization_grace", 1.0);
+    declare_parameter<double>("turn_in_place_angle_deg", 60.0);
+    localization_sub_ = create_subscription<std_msgs::msg::Bool>(
+      "/navigation/localization_valid", 10,
+      [this](const std_msgs::msg::Bool::SharedPtr msg) {
+        localization_valid_ = msg->data;
+        localization_received_ = std::chrono::steady_clock::now();
+      });
     declare_parameter<double>("goal_position_tolerance", 0.05);
     declare_parameter<double>("goal_yaw_tolerance", 0.10);
     declare_parameter<double>("linear_gain", 1.5);
@@ -69,10 +81,17 @@ public:
     declare_parameter<double>("max_linear_speed", 0.60);
     declare_parameter<double>("max_lateral_speed", 0.60);
     declare_parameter<double>("max_angular_speed", 1.50);
+    declare_parameter<std::string>("speed_limit_topic", "/nav_speed_limit");
     declare_parameter<bool>("align_final_yaw", true);
     declare_parameter<double>("linear_deadband", 0.05);
     declare_parameter<double>("lateral_deadband", 0.05);
     declare_parameter<double>("angular_deadband", 0.05);
+    declare_parameter<bool>("smooth_cmd_vel", true);
+    declare_parameter<double>("max_linear_accel", 0.6);
+    declare_parameter<double>("max_lateral_accel", 0.4);
+    declare_parameter<double>("max_angular_accel", 1.5);
+    declare_parameter<double>("cmd_filter_alpha", 0.35);
+    declare_parameter<double>("angular_deadband_heading_deg", 2.0);
 
     tf_buffer_.setCreateTimerInterface(
       std::make_shared<tf2_ros::CreateTimerROS>(
@@ -99,6 +118,21 @@ public:
     manual_cmd_sub_ = create_subscription<geometry_msgs::msg::Twist>(
       manual_cmd_vel_topic, rclcpp::QoS(10).reliable(),
       std::bind(&D1ControllerNode::onManualCmdVel, this, std::placeholders::_1));
+    // 运行时导航限速：Float32MultiArray = [max_linear, max_angular]
+    // 只影响自主路径跟踪，手动摇杆仍用各自参数。
+    speed_limit_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
+      get_parameter("speed_limit_topic").as_string(), 10,
+      [this](const std_msgs::msg::Float32MultiArray::SharedPtr msg) {
+        if (msg->data.size() >= 1 && msg->data[0] > 0.0F) {
+          runtime_max_linear_ = static_cast<double>(msg->data[0]);
+        }
+        if (msg->data.size() >= 2 && msg->data[1] > 0.0F) {
+          runtime_max_angular_ = static_cast<double>(msg->data[1]);
+        }
+        RCLCPP_INFO(
+          get_logger(), "Runtime nav speed limit: linear=%.2f m/s angular=%.2f rad/s",
+          runtime_max_linear_, runtime_max_angular_);
+      });
     cmd_pub_ = create_publisher<geometry_msgs::msg::Twist>(cmd_vel_topic, 10);
     tracking_marker_pub_ = create_publisher<visualization_msgs::msg::Marker>(
       tracking_point_marker_topic, rclcpp::QoS(1).transient_local().reliable());
@@ -125,6 +159,24 @@ public:
   }
 
 private:
+  bool localizationReady() const
+  {
+    if (!get_parameter("require_localization_valid").as_bool()) {
+      return true;
+    }
+    const double age = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - localization_received_).count();
+    if (age > get_parameter("localization_timeout").as_double()) {
+      return false;
+    }
+    // Brief invalid stretches are tolerated: ICP occasionally rejects a single
+    // frame while the pose is still good. Invalidate only after a grace period.
+    if (localization_valid_) {
+      return true;
+    }
+    return age > get_parameter("localization_grace").as_double() ? false : true;
+  }
+
   void onPath(const nav_msgs::msg::Path::SharedPtr msg)
   {
     if (msg->poses.empty()) {
@@ -155,6 +207,10 @@ private:
       return;
     }
 
+    if (!localizationReady()) {
+      stopNavigation("Localization invalid or stale. Autonomous start rejected.");
+      return;
+    }
     if (pending_plan_.empty()) {
       RCLCPP_WARN(get_logger(), "Start navigation requested, but no pending planned_path is available.");
       return;
@@ -194,6 +250,10 @@ private:
 
   void activatePlan(const std::vector<geometry_msgs::msg::PoseStamped> & plan)
   {
+    if (!localizationReady()) {
+      stopNavigation("Localization invalid. Plan activation rejected.");
+      return;
+    }
     global_plan_ = plan;
     target_index_ = findInitialTargetIndex3D();
     pose_adjusting_ = false;
@@ -257,6 +317,10 @@ private:
 
   void onControlTimerImpl()
   {
+    if (!global_plan_.empty() && !localizationReady()) {
+      stopNavigation("Localization lost. Autonomous tracking aborted.");
+      return;
+    }
     if (global_plan_.empty()) {
       return;
     }
@@ -294,10 +358,9 @@ private:
       get_parameter("cross_track_angular_gain").as_double();
     const bool enable_lateral_motion = get_parameter("enable_lateral_motion").as_bool();
     const double heading_error = std::atan2(target.base_y, std::max(1.0e-6, target.base_x));
-    cmd_vel.linear.x = clamp(
-      target.base_x * linear_gain,
-      -get_parameter("max_linear_speed").as_double(),
-      get_parameter("max_linear_speed").as_double());
+    const double max_linear = std::min(
+      get_parameter("max_linear_speed").as_double(), runtime_max_linear_);
+    cmd_vel.linear.x = clamp(target.base_x * linear_gain, -max_linear, max_linear);
     if (enable_lateral_motion) {
       cmd_vel.linear.y = clamp(
         target.base_y * lateral_gain,
@@ -306,11 +369,27 @@ private:
     } else {
       cmd_vel.linear.y = 0.0;
     }
+    const double max_angular = std::min(
+      get_parameter("max_angular_speed").as_double(), runtime_max_angular_);
     cmd_vel.angular.z = clamp(
-      heading_error * heading_gain +
-      target.base_y * cross_track_angular_gain,
-      -get_parameter("max_angular_speed").as_double(),
-      get_parameter("max_angular_speed").as_double());
+      heading_error * heading_gain + target.base_y * cross_track_angular_gain,
+      -max_angular, max_angular);
+    // Large heading error: rotate in place first. Commanding forward + lateral +
+    // turn at once makes legged-wheel bases lurch and overshoot.
+    const double turn_in_place = get_parameter("turn_in_place_angle_deg").as_double() * M_PI / 180.0;
+    if (std::abs(heading_error) > turn_in_place) {
+      const double rotate_only = clamp(
+        heading_error * heading_gain, -get_parameter("max_angular_speed").as_double(),
+        get_parameter("max_angular_speed").as_double());
+      geometry_msgs::msg::Twist turning;
+      turning.angular.z = applyDeadband(rotate_only, get_parameter("angular_deadband").as_double());
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "Turn in place (heading_error=%.3f rad) cmd=(0.000, 0.000, %.3f)",
+        heading_error, turning.angular.z);
+      publishCmd(turning);
+      return;
+    }
     cmd_vel.linear.x = applyDeadband(cmd_vel.linear.x, get_parameter("linear_deadband").as_double());
     cmd_vel.linear.y = applyDeadband(cmd_vel.linear.y, get_parameter("lateral_deadband").as_double());
     cmd_vel.angular.z = applyDeadband(cmd_vel.angular.z, get_parameter("angular_deadband").as_double());
@@ -740,10 +819,50 @@ private:
     return true;
   }
 
+  static double slewStep(double target, double current, double max_delta)
+  {
+    const double delta = target - current;
+    if (std::abs(delta) <= max_delta) {
+      return target;
+    }
+    return current + std::copysign(max_delta, delta);
+  }
+
+  // Slew-rate limit + first-order filter on the command actually sent.
+  // Zero commands (stop / zero burst) bypass smoothing so safety latency is unchanged.
+  geometry_msgs::msg::Twist smoothCmdVel(const geometry_msgs::msg::Twist & raw)
+  {
+    const bool enabled = get_parameter("smooth_cmd_vel").as_bool();
+    const bool is_zero = std::abs(raw.linear.x) < 1.0e-9 && std::abs(raw.linear.y) < 1.0e-9 &&
+      std::abs(raw.angular.z) < 1.0e-9;
+    if (!enabled || is_zero || !has_smoothed_cmd_) {
+      has_smoothed_cmd_ = true;
+      smoothed_cmd_ = raw;
+      last_smooth_time_ = std::chrono::steady_clock::now();
+      return smoothed_cmd_;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::clamp(
+      std::chrono::duration<double>(now - last_smooth_time_).count(), 1.0e-3, 0.2);
+    last_smooth_time_ = now;
+    const double alpha = std::clamp(get_parameter("cmd_filter_alpha").as_double(), 0.05, 1.0);
+    geometry_msgs::msg::Twist out;
+    const auto step = [&](double target, double current, const char * accel_param) {
+        const double limited = slewStep(
+          target, current, get_parameter(accel_param).as_double() * dt);
+        return alpha * limited + (1.0 - alpha) * current;
+      };
+    out.linear.x = step(raw.linear.x, smoothed_cmd_.linear.x, "max_linear_accel");
+    out.linear.y = step(raw.linear.y, smoothed_cmd_.linear.y, "max_lateral_accel");
+    out.angular.z = step(raw.angular.z, smoothed_cmd_.angular.z, "max_angular_accel");
+    smoothed_cmd_ = out;
+    return out;
+  }
+
   void publishCmd(const geometry_msgs::msg::Twist & cmd_vel)
   {
     last_cmd_vel_ = cmd_vel;
-    cmd_pub_->publish(cmd_vel);
+    cmd_pub_->publish(smoothCmdVel(cmd_vel));
   }
 
   bool transformToBase(
@@ -882,6 +1001,15 @@ private:
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
 
+  double runtime_max_linear_ = 10.0;    // 运行时上限，10 表示不限制
+  double runtime_max_angular_ = 10.0;
+  rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr speed_limit_sub_;
+  bool has_smoothed_cmd_ = false;
+  geometry_msgs::msg::Twist smoothed_cmd_;
+  std::chrono::steady_clock::time_point last_smooth_time_{};
+  bool localization_valid_ = false;
+  std::chrono::steady_clock::time_point localization_received_{};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr localization_sub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr start_navigation_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stop_navigation_sub_;

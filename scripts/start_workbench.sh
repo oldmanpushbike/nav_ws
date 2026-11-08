@@ -10,4 +10,17 @@ fi
 source "$WS/install/setup.bash"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-30}"
 export LD_LIBRARY_PATH="$WS/third_party/unitree_sdk2/install/lib:${LD_LIBRARY_PATH:-}"
+# Bind the navigation web page and rosbridge so phones on the same LAN can reach them.
+# 0.0.0.0 covers all interfaces and survives Wi-Fi IP changes. Restrict exposure with a
+# firewall: rosbridge has no authentication and can publish ROS commands.
+# Override with: GO2W_WEB_BIND=127.0.0.1 bash scripts/start_workbench.sh   (local only)
+#           or: GO2W_WEB_BIND=10.0.0.5   bash scripts/start_workbench.sh   (one address)
+export GO2W_WEB_BIND="${GO2W_WEB_BIND:-0.0.0.0}"
+if [ "$GO2W_WEB_BIND" != "127.0.0.1" ]; then
+  LAN_IPS=$(ip -br -4 addr show scope global 2>/dev/null | awk '{print $3}' | cut -d/ -f1 | tr '\n' ' ')
+  echo "[workbench] 导航网页/rosbridge 绑定: $GO2W_WEB_BIND" >&2
+  [ -n "$LAN_IPS" ] && echo "[workbench] 本机可用地址: $LAN_IPS" >&2
+  echo "[workbench] 手机请访问 http://<上列地址>:8081/ ，网页内 rosbridge 为 ws://<同一地址>:9090" >&2
+  echo "[workbench] 注意: 9090 无认证，仅限可信局域网，建议用防火墙限制来源" >&2
+fi
 exec python3 "$WS/scripts/workbench_server.py" "$@"

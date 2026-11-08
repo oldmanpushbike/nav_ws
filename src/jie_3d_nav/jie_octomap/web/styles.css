@@ -441,3 +441,10 @@ button {
     padding: 10px 12px;
   }
 }
+
+/* 导航速度上限卡片 */
+.nav-speed-card{margin:10px 0;padding:10px 12px;border:1px solid rgba(147,181,196,.28);border-radius:12px;background:rgba(10,18,24,.55)}
+.nav-speed-card label{display:block;font-size:.8rem;margin:6px 0 2px;color:#bcd4de}
+.nav-speed-card input[type=range]{width:100%}
+.nav-speed-card small{display:block;margin-top:6px;font-size:.72rem;color:#8fa6b0;line-height:1.35}
+#nav-speed-status{margin-top:6px;font-size:.78rem;color:#7fe0a0}

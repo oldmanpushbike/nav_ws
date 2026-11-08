@@ -31,6 +31,22 @@
         <button id="review-path-btn" type="button" disabled>检查路径 / 打开执行确认</button>
         <p>“导航目标”从定位TF自动取起点；“起始点/目标点”仅用于手工规划测试。</p>
         <button id="stop-navigation-btn" type="button" class="danger-stop">停止导航并禁用桥</button>
+        <div class="nav-speed-card">
+          <div class="joystick-title">导航速度上限</div>
+          <label for="nav-speed-slider">线速度 <span id="nav-speed-value">0.35</span> m/s</label>
+          <input id="nav-speed-slider" type="range" min="5" max="70" value="35" step="5" />
+          <label for="nav-turn-slider">角速度 <span id="nav-turn-value">0.60</span> rad/s</label>
+          <input id="nav-turn-slider" type="range" min="10" max="150" value="60" step="10" />
+          <button id="apply-nav-speed-btn" type="button" class="secondary">应用导航速度</button>
+          <small>仅影响自主导航限速，不改变手动摇杆。需 /d1_controller/set_speed 服务可用。</small>
+          <div id="nav-speed-status"></div>
+          <hr />
+          <label for="robot-radius-slider">碰撞半径 <span id="robot-radius-value">0.25</span> m</label>
+          <input id="robot-radius-slider" type="range" min="15" max="80" value="25" step="5" />
+          <button id="apply-radius-btn" type="button" class="secondary">应用碰撞半径</button>
+          <small>运行时修改会立即重算可通行/禁行/代价层，路径随之更新。半径越大越安全，但窄走廊可能不通。</small>
+          <div id="robot-radius-status"></div>
+        </div>
         <div class="joystick-card" aria-label="手动运动控制">
           <div class="joystick-title">手动控制</div>
           <div id="motion-joystick" class="joystick-pad">

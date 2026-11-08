@@ -20,3 +20,9 @@
   #logs{height:clamp(80px,20vh,220px);max-height:220px;min-height:0;margin:6px 0 0}
 }
 @media(max-width:850px){main{grid-template-columns:1fr}header{gap:15px}#viewport{height:45vh}}
+
+/* service monitor panel */
+#services{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+#services .svc{font-size:.78rem;padding:4px 10px;border-radius:10px;border:1px solid rgba(147,181,196,.35);background:rgba(10,18,24,.6)}
+#services .svc.up{border-color:#69d17a;color:#aef0bb}
+#services .svc.down{border-color:#e48080;color:#ffc9c9}

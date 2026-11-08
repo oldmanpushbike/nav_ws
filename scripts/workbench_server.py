@@ -88,9 +88,34 @@ class Workbench:
                     logs[p.stem] = f.read().decode(errors='replace')
             return dict(mode=self.mode, pending=self.pending, error=self.error,
                         files=sorted(files), processes=processes, logs=logs,
+                        services=self.service_health(),
                         telemetry=self.telemetry, localization=self.localization,
                         selected_map=self.selected_map, result=self.result, navigation=self.navigation,
                         cloud={k: v for k, v in self.cloud.items() if k != 'points'})
+
+    def service_health(self):
+        """Probe the configured bind address first, then loopback.
+
+        Services may be bound to a LAN address only (GO2W_WEB_BIND), in which
+        case connecting to 127.0.0.1 falsely reports them as closed.
+        """
+        import socket
+        bind = os.environ.get('GO2W_WEB_BIND', '127.0.0.1')
+        hosts = [bind] if bind not in ('0.0.0.0', '') else ['127.0.0.1']
+        if bind not in ('0.0.0.0', '127.0.0.1', ''):
+            hosts.append('127.0.0.1')
+        health = {}
+        for port, label in ((8081, 'nav_web'), (8090, 'workbench'), (9090, 'rosbridge')):
+            state = 'closed'
+            for host in hosts:
+                try:
+                    with socket.create_connection((host, port), timeout=.3):
+                        state = 'listening@' + host
+                        break
+                except OSError:
+                    continue
+            health[label] = state
+        return health
 
     def action(self, action, data):
         with self.lock:
@@ -161,6 +186,7 @@ class Workbench:
                         before = set(MAPS.glob('bundle_*'))
                         self.spawn('package', ['python3', str(WS/'scripts/workbench_package.py'),
                             str(source), '--resolution', str(resolution), '--radius', str(radius),
+                            '--nav-height', str(data.get('nav_height', 1.5)),
                             '--domain', '72' if os.environ.get('ROS_DOMAIN_ID') == '71' else '71'])
                         if self.processes['package'].wait() != 0:
                             raise RuntimeError('地图包生成失败，请检查 package 日志和 bundle 目录日志')
@@ -287,6 +313,24 @@ class Workbench:
                 self.manual_deadline = 0.0
                 self.navigation['manual'] = False
                 self.ros_commands.append(('stop', None))
+            elif action == 'shutdown_navigation':
+                if not self.navigation['started']:
+                    raise ValueError('导航软件未启动')
+                self.ros_commands.append(('stop', None))
+                for name in ('cmd_bridge', 'navigation'):
+                    self.stop(name)
+                self.navigation = dict(started=False, path=[], goal=None, stamp=0)
+            elif action == 'kill_all_services':
+                self.ros_commands.append(('stop', None))
+                stopped = []
+                for name in list(self.processes):
+                    self.stop(name)
+                    stopped.append(name)
+                self.navigation = dict(started=False, path=[], goal=None, stamp=0)
+                self.localization = dict(accepted=False, stamp=0, fitness=0)
+                self.mode = 'idle'
+                self.initial_pose_request = None
+                self.result = '已停止服务：' + (', '.join(stopped) if stopped else '无')
             elif action == 'localize':
                 if self.demo or self.mode != 'idle':
                     raise ValueError('请先结束当前任务；测试模式禁止启动定位')
@@ -315,7 +359,7 @@ class Workbench:
                     self.spawn('livox', ['ros2', 'launch', 'livox_ros_driver2', 'msg_MID360s_launch.py'])
                     self.spawn('fastlio', ['ros2', 'run', 'fast_lio', 'fastlio_mapping', '--ros-args', '--params-file', str(temp)])
                     self.spawn('localization', ['python3', str(WS / 'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/global_localization.py'),
-                                               '--ros-args', '-p', f'pcd_map_path:={source}'])
+                                               '--ros-args', '-p', f'pcd_map_path:={source}', '-p', 'automatic_initialization:=false'])
                     self.spawn('fusion', ['python3', str(WS/'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/transform_fusion.py')])
                 except Exception:
                     for name in ('fusion', 'localization', 'fastlio', 'livox'):
@@ -412,6 +456,33 @@ def ros_cloud(state):
     stop_pub = node.create_publisher(Bool, '/stop_navigation', 10)
     enable_pub = node.create_publisher(Bool, '/go2w_cmd_enable', 10)
     heartbeat_pub = node.create_publisher(Bool, '/go2w_control_heartbeat', 10)
+    validity_pub = node.create_publisher(Bool, '/navigation/localization_valid', 10)
+    # Debounced localization gate: a single rejected ICP frame must not abort
+    # motion. Validity drops only after several consecutive rejections, and the
+    # last accepted transform keeps being usable within a grace window.
+    validity_state = {'last_accepted': 0.0, 'failures': 0, 'valid': False}
+
+    def publish_validity():
+        now = time.time()
+        with state.lock:
+            loc = state.localization.copy()
+            odom_ok = 0 <= now - state.telemetry.get('odom_stamp', 0) < 2
+            localizing = state.mode == 'localizing'
+        if localizing and loc.get('accepted') and 0 <= now - loc.get('stamp', 0) < 3:
+            validity_state['last_accepted'] = now
+            validity_state['failures'] = 0
+        elif localizing and loc.get('stamp', 0) > 0:
+            validity_state['failures'] += 1
+        else:
+            validity_state['failures'] += 1
+        # 3 consecutive rejections (about 0.3 s at 10 Hz) or 2 s without a good
+        # match both invalidate; otherwise keep the last good match alive.
+        stale = now - validity_state['last_accepted'] > 2.0
+        valid = (localizing and odom_ok and not stale
+                 and validity_state['failures'] < 3)
+        validity_state['valid'] = bool(valid)
+        validity_pub.publish(Bool(data=bool(valid)))
+    node.create_timer(.1, publish_validity)
     workbench_auto_authorized = False
     def nav_commands():
         nonlocal workbench_auto_authorized

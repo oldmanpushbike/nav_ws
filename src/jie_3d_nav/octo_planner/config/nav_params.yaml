@@ -17,18 +17,26 @@ d1_controller:
     tracking_debug_view_size_px: 640
     tracking_debug_view_pixels_per_meter: 80.0
     tracking_debug_view_frequency: 10.0
-    linear_gain: 1.0
-    lateral_gain: 0.8
-    heading_gain: 0.8
-    cross_track_angular_gain: 0.5
-    final_yaw_gain: 0.3
+    # Tuned for a first low-speed, smooth run on Go2-W. Raise only after on-robot validation.
+    lookahead_distance: 0.45
+    linear_gain: 0.8
+    lateral_gain: 0.5
+    heading_gain: 0.5
+    cross_track_angular_gain: 0.3
+    final_yaw_gain: 0.25
     enable_lateral_motion: true
-    max_linear_speed: 0.7
-    max_lateral_speed: 0.5
-    max_angular_speed: 0.9
+    max_linear_speed: 0.35
+    max_lateral_speed: 0.15
+    max_angular_speed: 0.6
     align_final_yaw: true
-    linear_deadband: 0.05
-    lateral_deadband: 0.05
-    angular_deadband: 0.05
+    linear_deadband: 0.02
+    lateral_deadband: 0.02
+    angular_deadband: 0.02
+    # Command smoothing: slew-rate limit + first-order filter. Zero commands bypass it.
+    smooth_cmd_vel: true
+    max_linear_accel: 0.6
+    max_lateral_accel: 0.4
+    max_angular_accel: 1.5
+    cmd_filter_alpha: 0.35
     goal_position_tolerance: 0.1
     goal_yaw_tolerance: 0.2

@@ -2,8 +2,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <queue>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -20,6 +22,7 @@
 #include "octomap_msgs/conversions.h"
 #include "octomap_msgs/msg/octomap.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
 #include "visualization_msgs/msg/marker.hpp"
@@ -46,6 +49,37 @@ struct GridIndexHash
     const std::size_t h2 = std::hash<int>{}(k.y);
     const std::size_t h3 = std::hash<int>{}(k.z);
     return h1 ^ (h2 << 1) ^ (h3 << 2);
+  }
+};
+
+// A* 状态 = 位置 + 来向。只带位置时，转向代价在合并同位置不同来向时丢失，
+// 导致路径反复左右折返（波形）。把来向纳入状态后，转向代价才真正生效。
+struct StateKey
+{
+  int x;
+  int y;
+  int z;
+  int dx;
+  int dy;
+  int dz;
+
+  bool operator==(const StateKey & o) const
+  {
+    return x == o.x && y == o.y && z == o.z && dx == o.dx && dy == o.dy && dz == o.dz;
+  }
+};
+
+struct StateKeyHash
+{
+  std::size_t operator()(const StateKey & k) const
+  {
+    std::size_t h = std::hash<int>{}(k.x);
+    h = h * 31 + std::hash<int>{}(k.y);
+    h = h * 31 + std::hash<int>{}(k.z);
+    h = h * 31 + std::hash<int>{}(k.dx + 1);
+    h = h * 31 + std::hash<int>{}(k.dy + 1);
+    h = h * 31 + std::hash<int>{}(k.dz + 1);
+    return h;
   }
 };
 
@@ -109,12 +143,30 @@ public:
     declare_parameter<std::string>("risk_cost_topic", "/risk_cost_cells");
     declare_parameter<std::string>("frame_id", "map");
     declare_parameter<double>("robot_radius", 0.20);
-    declare_parameter<int>("max_iterations", 250000);
-    declare_parameter<int>("snap_search_radius_cells", 8);
+    declare_parameter<int>("max_iterations", 600000);
+    declare_parameter<int>("snap_search_radius_cells", 4);
     declare_parameter<bool>("require_ground_support", true);
     declare_parameter<bool>("strict_direct_ground_support", true);
     declare_parameter<int>("ground_support_xy_radius_cells", 1);
     declare_parameter<int>("ground_support_depth_cells", 2);
+    // --- 高度图通行模型 ---
+    // Δ≤1格: 正常通行; Δ=2格: 通行但加代价; Δ≥3格: 禁行(整列从站立层铺到顶部)
+    declare_parameter<double>("navigation_max_height", 1.5);
+    declare_parameter<int>("step_free_cells", 1);
+    declare_parameter<int>("step_cost_cells", 2);
+    declare_parameter<int>("step_blocked_cells", 3);
+    // 代价来源：2 格突变(台坎) + 到最近禁行(墙)的距离衰减代价
+    declare_parameter<double>("step_penalty_weight", 2.0);
+    declare_parameter<int>("step_penalty_radius", 1);
+    declare_parameter<bool>("enable_wall_distance_cost", true);
+    declare_parameter<double>("wall_cost_max", 8.0);
+    declare_parameter<double>("wall_cost_falloff", 1.8);
+    // 转向代价：抑制路线频繁折返，鼓励走直线
+    declare_parameter<bool>("enable_turn_penalty", true);
+    declare_parameter<double>("turn_penalty_weight", 6.0);
+    // 路径简化：若两点间直线全程可通行，则跳过中间点，消除 26 邻域锯齿
+    declare_parameter<bool>("enable_path_simplify", true);
+    declare_parameter<int>("min_region_cells", 4);
     declare_parameter<bool>("enable_preblocked_costmap", true);
     declare_parameter<int>("preblocked_costmap_radius_cells", 3);
     declare_parameter<double>("preblocked_costmap_weight", 1.5);
@@ -172,6 +224,47 @@ public:
       std::bind(
         &JiePathNode::handleGetMapMeta, this, std::placeholders::_1,
         std::placeholders::_2));
+    // 运行时可调参数：修改后立即重算通行/禁行/代价层，避免"显示与规划判定不一致"
+    param_cb_ = add_on_set_parameters_callback(
+      [this](const std::vector<rclcpp::Parameter> & params) {
+        bool need_rebuild = false;
+        for (const auto & p : params) {
+          const auto & name = p.get_name();
+          if (name == "robot_radius" || name == "step_free_cells" ||
+            name == "step_cost_cells" || name == "step_blocked_cells" ||
+            name == "navigation_max_height" || name == "min_region_cells" ||
+            name == "step_penalty_weight" || name == "step_penalty_radius" ||
+            name == "wall_cost_max" || name == "wall_cost_falloff" ||
+            name == "enable_wall_distance_cost" || name == "preblocked_costmap_weight")
+          {
+            need_rebuild = true;
+          }
+        }
+        rcl_interfaces::msg::SetParametersResult result;
+        result.successful = true;
+        if (need_rebuild && octree_ && map_ready_) {
+          pending_rebuild_ = true;
+        }
+        return result;
+      });
+
+    rebuild_timer_ = create_wall_timer(
+      std::chrono::milliseconds(200),
+      [this]() {
+        if (!pending_rebuild_ || !octree_ || !map_ready_) {
+          return;
+        }
+        pending_rebuild_ = false;
+        rebuildPreblockedCells();
+        rebuildDerivedLayers();
+        rebuildPreblockedCostmap();
+        RCLCPP_INFO(
+          get_logger(), "Layers rebuilt after parameter change (robot_radius=%.2f)",
+          get_parameter("robot_radius").as_double());
+        if (has_start_ && has_goal_) {
+          planAndPublish();
+        }
+      });
     export_snapshot_srv_ = create_service<jie_map_msgs::srv::ExportNavigationSnapshot>(
       "~/export_snapshot",
       std::bind(
@@ -578,70 +671,156 @@ private:
     return false;
   }
 
+  double getPreblockedCost(const GridIndex & idx) const
+  {
+    const auto it = preblocked_costmap_.find(idx);
+    if (it == preblocked_costmap_.end()) {
+      return 0.0;
+    }
+    return it->second;
+  }
+
+  void publishCellSetMarker(
+    const std::unordered_set<GridIndex, GridIndexHash> & cells,
+    const rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr & publisher,
+    const std::string & ns, float r_color, float g_color, float b_color, float a_color) const
+  {
+    if (!octree_ || !publisher) {
+      return;
+    }
+    visualization_msgs::msg::Marker marker;
+    marker.header.stamp = now();
+    marker.header.frame_id = get_parameter("frame_id").as_string();
+    marker.ns = ns;
+    marker.id = 0;
+    marker.type = visualization_msgs::msg::Marker::CUBE_LIST;
+    marker.action = visualization_msgs::msg::Marker::ADD;
+    marker.pose.orientation.w = 1.0;
+    const double resolution = octree_->getResolution();
+    marker.scale.x = resolution;
+    marker.scale.y = resolution;
+    marker.scale.z = resolution;
+    marker.color.r = r_color;
+    marker.color.g = g_color;
+    marker.color.b = b_color;
+    marker.color.a = a_color;
+    marker.points.reserve(cells.size());
+    for (const auto & c : cells) {
+      const auto p = gridToWorld(c);
+      geometry_msgs::msg::Point q;
+      q.x = p.x();
+      q.y = p.y();
+      q.z = p.z();
+      marker.points.push_back(q);
+    }
+    publisher->publish(marker);
+  }
+
+  // ===================== 高度图通行模型 =====================
+  // 每个 XY 列只取"最低的 下方有占据、上方为空 的空隙层"作为站立层。
+  // 与 4 邻域已知列的最大高度差决定该列属于 自由通行 / 加代价 / 禁行。
+  // 空白列(无占据)不输出任何层。
+  void rebuildHeightMap()
+  {
+    height_map_.clear();
+    if (!octree_) {
+      return;
+    }
+    const double r = octree_->getResolution();
+    const double nav_top = get_parameter("navigation_max_height").as_double();
+    std::unordered_map<int64_t, std::set<int>> columns;
+    for (auto it = octree_->begin_leafs(); it != octree_->end_leafs(); ++it) {
+      if (!octree_->isNodeOccupied(*it)) {
+        continue;
+      }
+      const int gx = static_cast<int>(std::floor(it.getX() / r));
+      const int gy = static_cast<int>(std::floor(it.getY() / r));
+      const int gz = static_cast<int>(std::floor(it.getZ() / r));
+      const int64_t key = (static_cast<int64_t>(gx) << 32) ^
+        static_cast<int64_t>(static_cast<uint32_t>(gy));
+      columns[key].insert(gz);
+    }
+    const int top_idx = static_cast<int>(std::ceil(nav_top / r));
+    for (const auto & entry : columns) {
+      const auto & zs = entry.second;
+      const int z_low = *zs.begin();
+      int z_stand = z_low + 1;
+      while (zs.count(z_stand)) {
+        ++z_stand;   // 连续占据的上方第一个空格
+      }
+      if (z_stand > top_idx) {
+        continue;    // 已超出导航高度上限，不参与
+      }
+      height_map_[entry.first] = z_stand;
+    }
+    RCLCPP_INFO(
+      get_logger(), "Height map: columns=%zu top_index=%d", height_map_.size(), top_idx);
+  }
+
+  int heightAt(int64_t key) const
+  {
+    const auto found = height_map_.find(key);
+    return found == height_map_.end() ? std::numeric_limits<int>::min() : found->second;
+  }
+
+  static int64_t colKey(int gx, int gy)
+  {
+    return (static_cast<int64_t>(gx) << 32) ^ static_cast<int64_t>(static_cast<uint32_t>(gy));
+  }
+
+  // 4 邻域中已知列的最大高度差；无已知邻居返回 -1
+  int maxNeighbourRise(int gx, int gy, int z_stand) const
+  {
+    int rise = -1;
+    const int dx[4] = {1, -1, 0, 0};
+    const int dy[4] = {0, 0, 1, -1};
+    for (int i = 0; i < 4; ++i) {
+      const int nz = heightAt(colKey(gx + dx[i], gy + dy[i]));
+      if (nz == std::numeric_limits<int>::min()) {
+        continue;
+      }
+      rise = std::max(rise, std::abs(z_stand - nz));
+    }
+    return rise;
+  }
+
   void rebuildPreblockedCells()
   {
     preblocked_cells_.clear();
     if (!octree_) {
       return;
     }
-
-    std::unordered_set<GridIndex, GridIndexHash> candidates;
-    for (auto it = octree_->begin_leafs(); it != octree_->end_leafs(); ++it) {
-      if (!octree_->isNodeOccupied(*it)) {
+    rebuildHeightMap();
+    const int blocked_cells = std::max(1, static_cast<int>(
+      get_parameter("step_blocked_cells").as_int()));
+    const int top_idx = static_cast<int>(std::ceil(
+      get_parameter("navigation_max_height").as_double() / octree_->getResolution()));
+    for (const auto & entry : height_map_) {
+      const int gx = static_cast<int>(static_cast<uint32_t>(entry.first >> 32));
+      const int gy = static_cast<int>(static_cast<uint32_t>(entry.first & 0xffffffff));
+      const int z_stand = entry.second;
+      const int rise = maxNeighbourRise(gx, gy, z_stand);
+      if (rise < 0 || rise < blocked_cells) {
         continue;
       }
-      const GridIndex occ = worldToGrid(it.getX(), it.getY(), it.getZ());
-      for (int dx = -1; dx <= 1; ++dx) {
-        for (int dy = -1; dy <= 1; ++dy) {
-          if (dx == 0 && dy == 0) {
-            continue;
-          }
-          candidates.insert(GridIndex{occ.x + dx, occ.y + dy, occ.z});
+      // 禁行：从站立层一路铺到导航上限，形成竖直墙面
+      for (int z = z_stand; z <= top_idx; ++z) {
+        const GridIndex idx{gx, gy, z};
+        if (!isInsideMetricBounds(idx) || isOccupiedCell(idx)) {
+          continue;
         }
+        preblocked_cells_.insert(idx);
       }
     }
-
-    for (const auto & c : candidates) {
-      if (!isInsideMetricBounds(c)) {
-        continue;
-      }
-      if (isOccupiedCell(c)) {
-        continue;
-      }
-      const GridIndex below0{c.x, c.y, c.z - 1};
-      const bool below0_occ = isInsideMetricBounds(below0) && isOccupiedCell(below0);
-      if (below0_occ && hasSameLevelNeighborWithOccupiedAbove(c)) {
-        preblocked_cells_.insert(c);
-        continue;
-      }
-      const GridIndex above1{c.x, c.y, c.z + 1};
-      const bool above1_occ = isInsideMetricBounds(above1) && isOccupiedCell(above1);
-      if (!hasNonOccupiedNeighborSameLevel(c)) {
-        continue;
-      }
-      if (above1_occ) {
-        continue;
-      }
-      const GridIndex below1{c.x, c.y, c.z - 1};
-      if (!isInsideMetricBounds(below1)) {
-        continue;
-      }
-      const bool below1_non_occupied = !isOccupiedCell(below1);
-      if (below1_non_occupied) {
-        preblocked_cells_.insert(c);
-      }
-    }
-
     for (const auto & c : external_preblocked_cells_) {
       if (isInsideMetricBounds(c) && !isOccupiedCell(c)) {
         preblocked_cells_.insert(c);
       }
     }
-
     RCLCPP_INFO(
       get_logger(),
-      "Preprocess mask rebuilt. preblocked_cells=%zu external=%zu",
-      preblocked_cells_.size(), external_preblocked_cells_.size());
+      "Preprocess mask rebuilt (height-map). preblocked_cells=%zu external=%zu blocked_at_rise=%d",
+      preblocked_cells_.size(), external_preblocked_cells_.size(), blocked_cells);
     publishPreblockedCellsMarker();
   }
 
@@ -679,107 +858,146 @@ private:
   void rebuildPreblockedCostmap()
   {
     preblocked_costmap_.clear();
-    if (!octree_) {
+    if (!octree_ || height_map_.empty()) {
       return;
     }
-    const bool enable = get_parameter("enable_preblocked_costmap").as_bool();
-    if (!enable) {
+    if (!get_parameter("enable_preblocked_costmap").as_bool()) {
       return;
     }
+    const int cost_rise = std::max(1, static_cast<int>(
+      get_parameter("step_cost_cells").as_int()));       // 2 格突变
+    const int blocked_rise = std::max(1, static_cast<int>(
+      get_parameter("step_blocked_cells").as_int()));    // 3 格以上(禁行)
+    const double step_weight = get_parameter("step_penalty_weight").as_double();
+    const int step_radius = std::max(0, static_cast<int>(
+      get_parameter("step_penalty_radius").as_int()));
 
-    const int radius_cells = std::max(
-      1, static_cast<int>(get_parameter("preblocked_costmap_radius_cells").as_int()));
-    const double denom = static_cast<double>(radius_cells) + 1.0;
+    // ---- ① 到最近禁行(墙)的距离场，代价随距离衰减 ----
+    // 对所有列做一次 8 邻域 BFS，得到每列到最近禁行列的格数。
+    // 这样代价是连续梯度，A* 会自然沿走廊中线行进，而不是贴着墙走。
+    if (get_parameter("enable_wall_distance_cost").as_bool()) {
+      const double wall_cost_max = get_parameter("wall_cost_max").as_double();
+      const double falloff = std::max(0.5, get_parameter("wall_cost_falloff").as_double());
+      std::unordered_set<int64_t> blocked_columns;
+      for (const auto & entry : height_map_) {
+        const int gx = static_cast<int>(static_cast<uint32_t>(entry.first >> 32));
+        const int gy = static_cast<int>(static_cast<uint32_t>(entry.first & 0xffffffff));
+        if (maxNeighbourRise(gx, gy, entry.second) >= blocked_rise) {
+          blocked_columns.insert(entry.first);
+        }
+      }
+      std::unordered_map<int64_t, int> distance;
+      std::queue<std::pair<int, int>> candidates;
+      for (const auto key : blocked_columns) {
+        const int gx = static_cast<int>(static_cast<uint32_t>(key >> 32));
+        const int gy = static_cast<int>(static_cast<uint32_t>(key & 0xffffffff));
+        distance.emplace(key, 0);
+        candidates.emplace(gx, gy);
+      }
+      const int max_dist = static_cast<int>(std::ceil(falloff)) + 1;
+      const int ddx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+      const int ddy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+      while (!candidates.empty()) {
+        const auto cur = candidates.front();
+        candidates.pop();
+        const int64_t cur_key = colKey(cur.first, cur.second);
+        const int d = distance[cur_key];
+        if (d >= max_dist) {
+          continue;
+        }
+        for (int i = 0; i < 8; ++i) {
+          const int nx = cur.first + ddx[i];
+          const int ny = cur.second + ddy[i];
+          const int64_t nkey = colKey(nx, ny);
+          if (distance.count(nkey)) {
+            continue;
+          }
+          if (!height_map_.count(nkey)) {
+            continue;   // 空白列不参与距离场
+          }
+          distance.emplace(nkey, d + 1);
+          candidates.emplace(nx, ny);
+        }
+      }
+      std::size_t wall_cells = 0;
+      for (const auto & entry : height_map_) {
+        const auto found = distance.find(entry.first);
+        if (found == distance.end() || found->second == 0) {
+          continue;   // 禁行本身或距离场范围外
+        }
+        const int gx = static_cast<int>(static_cast<uint32_t>(entry.first >> 32));
+        const int gy = static_cast<int>(static_cast<uint32_t>(entry.first & 0xffffffff));
+        const int z_stand = entry.second;
+        const int rise = maxNeighbourRise(gx, gy, z_stand);
+        if (rise < 0 || rise >= blocked_rise) {
+          continue;
+        }
+        const double d_metres = found->second * octree_->getResolution();
+        const double factor = 1.0 - (d_metres / falloff);
+        if (factor <= 0.0) {
+          continue;
+        }
+        const float cost = static_cast<float>(wall_cost_max * factor);
+        const GridIndex idx{gx, gy, z_stand};
+        if (!isInsideMetricBounds(idx) || isOccupiedCell(idx)) {
+          continue;
+        }
+        preblocked_costmap_[idx] = cost;
+        ++wall_cells;
+      }
+      RCLCPP_INFO(
+        get_logger(), "Wall distance cost: cells=%zu max=%.2f falloff=%.2f",
+        wall_cells, wall_cost_max, falloff);
+    }
 
-    for (const auto & c : preblocked_cells_) {
-      for (int dx = -radius_cells; dx <= radius_cells; ++dx) {
-        for (int dy = -radius_cells; dy <= radius_cells; ++dy) {
-          for (int dz = -radius_cells; dz <= radius_cells; ++dz) {
-            if (dx == 0 && dy == 0 && dz == 0) {
-              continue;
-            }
-            const GridIndex n{c.x + dx, c.y + dy, c.z + dz};
-            if (!isInsideMetricBounds(n)) {
-              continue;
-            }
-            if (traversable_cells_.find(n) == traversable_cells_.end()) {
-              continue;
-            }
-            if (preblocked_cells_.find(n) != preblocked_cells_.end()) {
-              continue;
-            }
-            const double d = std::sqrt(
-              static_cast<double>(dx * dx + dy * dy + dz * dz));
-            if (d > static_cast<double>(radius_cells)) {
-              continue;
-            }
-            const double cst = std::max(0.0, (denom - d) / denom);
-            auto it = preblocked_costmap_.find(n);
-            if (it == preblocked_costmap_.end() || cst > it->second) {
-              preblocked_costmap_[n] = cst;
-            }
+    // ---- ② 台坎(Δ=2)周边加代价，与距离场代价取较大值 ----
+    std::size_t step_sources = 0;
+    for (const auto & entry : height_map_) {
+      const int gx = static_cast<int>(static_cast<uint32_t>(entry.first >> 32));
+      const int gy = static_cast<int>(static_cast<uint32_t>(entry.first & 0xffffffff));
+      const int z_stand = entry.second;
+      const int rise = maxNeighbourRise(gx, gy, z_stand);
+      if (rise < cost_rise || rise >= blocked_rise) {
+        continue;
+      }
+      ++step_sources;
+      for (int dx = -step_radius; dx <= step_radius; ++dx) {
+        for (int dy = -step_radius; dy <= step_radius; ++dy) {
+          const int nx = gx + dx;
+          const int ny = gy + dy;
+          const int nz = heightAt(colKey(nx, ny));
+          if (nz == std::numeric_limits<int>::min()) {
+            continue;
+          }
+          const int n_rise = maxNeighbourRise(nx, ny, nz);
+          if (n_rise < 0 || n_rise >= blocked_rise) {
+            continue;
+          }
+          const GridIndex idx{nx, ny, nz};
+          if (!isInsideMetricBounds(idx) || isOccupiedCell(idx)) {
+            continue;
+          }
+          const float weight = static_cast<float>(step_weight);
+          auto found = preblocked_costmap_.find(idx);
+          if (found == preblocked_costmap_.end()) {
+            preblocked_costmap_.emplace(idx, weight);
+          } else if (found->second < weight) {
+            found->second = weight;
           }
         }
       }
     }
 
     RCLCPP_INFO(
-      get_logger(),
-      "Preblocked costmap rebuilt. cells=%zu radius=%d",
-      preblocked_costmap_.size(), radius_cells);
+      get_logger(), "Cost layer rebuilt: step_sources=%zu step_w=%.2f total_cells=%zu",
+      step_sources, step_weight, preblocked_costmap_.size());
     publishRiskCostCloud();
-  }
-
-  double getPreblockedCost(const GridIndex & idx) const
-  {
-    const auto it = preblocked_costmap_.find(idx);
-    if (it == preblocked_costmap_.end()) {
-      return 0.0;
-    }
-    return it->second;
-  }
-
-  void publishCellSetMarker(
-    const std::unordered_set<GridIndex, GridIndexHash> & cells,
-    const rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr & publisher,
-    const std::string & ns, float r_color, float g_color, float b_color, float a_color) const
-  {
-    if (!octree_ || !publisher) {
-      return;
-    }
-
-    visualization_msgs::msg::Marker marker;
-    marker.header.stamp = now();
-    marker.header.frame_id = get_parameter("frame_id").as_string();
-    marker.ns = ns;
-    marker.id = 0;
-    marker.type = visualization_msgs::msg::Marker::CUBE_LIST;
-    marker.action = visualization_msgs::msg::Marker::ADD;
-    marker.pose.orientation.w = 1.0;
-    const double resolution = octree_->getResolution();
-    marker.scale.x = resolution;
-    marker.scale.y = resolution;
-    marker.scale.z = resolution;
-    marker.color.r = r_color;
-    marker.color.g = g_color;
-    marker.color.b = b_color;
-    marker.color.a = a_color;
-    marker.points.reserve(cells.size());
-    for (const auto & c : cells) {
-      const auto p = gridToWorld(c);
-      geometry_msgs::msg::Point q;
-      q.x = p.x();
-      q.y = p.y();
-      q.z = p.z();
-      marker.points.push_back(q);
-    }
-    publisher->publish(marker);
   }
 
   void publishPreblockedCellsMarker()
   {
     publishCellSetMarker(
-      preblocked_cells_, preblocked_marker_pub_, "preblocked_cells", 0.15F, 0.35F, 1.0F, 0.95F);
+      preblocked_cells_, preblocked_marker_pub_, "preblocked_cells", 1.0F, 0.10F, 0.10F, 0.95F);
   }
 
   void publishRiskCostCloud() const
@@ -824,44 +1042,69 @@ private:
   void rebuildDerivedLayers()
   {
     traversable_cells_.clear();
-    if (!octree_) {
+    if (!octree_ || height_map_.empty()) {
       return;
     }
+    const int free_cells = std::max(1, static_cast<int>(
+      get_parameter("step_free_cells").as_int()));
+    const int blocked_cells = std::max(1, static_cast<int>(
+      get_parameter("step_blocked_cells").as_int()));
+    const int min_region = std::max(1, static_cast<int>(
+      get_parameter("min_region_cells").as_int()));
 
-    const bool require_ground_support = get_parameter("require_ground_support").as_bool();
-    const bool strict_direct_ground_support =
-      get_parameter("strict_direct_ground_support").as_bool();
-    const int support_xy_radius_cells = get_parameter("ground_support_xy_radius_cells").as_int();
-    const int support_depth_cells = get_parameter("ground_support_depth_cells").as_int();
-    const double robot_radius = get_parameter("robot_radius").as_double();
-    const bool lowest_traversable_only = get_parameter("lowest_traversable_only").as_bool();
+    std::unordered_set<GridIndex, GridIndexHash> candidates;
+    for (const auto & entry : height_map_) {
+      const int gx = static_cast<int>(static_cast<uint32_t>(entry.first >> 32));
+      const int gy = static_cast<int>(static_cast<uint32_t>(entry.first & 0xffffffff));
+      const int z_stand = entry.second;
+      const int rise = maxNeighbourRise(gx, gy, z_stand);
+      if (rise < 0 || rise >= blocked_cells) {
+        continue;   // 无邻居 / 已禁行
+      }
+      const GridIndex idx{gx, gy, z_stand};
+      if (!isInsideMetricBounds(idx) || isOccupiedCell(idx)) {
+        continue;
+      }
+      candidates.insert(idx);
+    }
+    (void)free_cells;
 
-    double min_x, min_y, min_z, max_x, max_y, max_z;
-    octree_->getMetricMin(min_x, min_y, min_z);
-    octree_->getMetricMax(max_x, max_y, max_z);
-    const GridIndex min_idx = worldToGrid(min_x, min_y, min_z);
-    const GridIndex max_idx = worldToGrid(max_x, max_y, max_z);
-
-    for (int x = min_idx.x; x <= max_idx.x; ++x) {
-      for (int y = min_idx.y; y <= max_idx.y; ++y) {
-        for (int z = min_idx.z; z <= max_idx.z; ++z) {
-          const GridIndex idx{x, y, z};
-          if (!isInsideMetricBounds(idx) || isOccupiedCell(idx)) {
-            continue;
-          }
-          if (isCellTraversable(
-              idx, robot_radius, require_ground_support, strict_direct_ground_support,
-              support_xy_radius_cells, support_depth_cells))
-          {
-            traversable_cells_.insert(idx);
-            if (lowest_traversable_only) {
-              break;
-            }
+    // 小碎块剔除
+    std::unordered_set<GridIndex, GridIndexHash> kept;
+    std::unordered_set<GridIndex, GridIndexHash> visited;
+    std::vector<GridIndex> stack;
+    for (const auto & seed : candidates) {
+      if (visited.count(seed)) {
+        continue;
+      }
+      std::vector<GridIndex> region;
+      stack.clear();
+      stack.push_back(seed);
+      visited.insert(seed);
+      while (!stack.empty()) {
+        const GridIndex cur = stack.back();
+        stack.pop_back();
+        region.push_back(cur);
+        const GridIndex nb[4] = {
+          {cur.x + 1, cur.y, cur.z}, {cur.x - 1, cur.y, cur.z},
+          {cur.x, cur.y + 1, cur.z}, {cur.x, cur.y - 1, cur.z}};
+        for (const auto & n : nb) {
+          if (candidates.count(n) && !visited.count(n)) {
+            visited.insert(n);
+            stack.push_back(n);
           }
         }
       }
+      if (static_cast<int>(region.size()) >= min_region) {
+        kept.insert(region.begin(), region.end());
+      }
     }
+    traversable_cells_ = std::move(kept);
 
+    RCLCPP_INFO(
+      get_logger(),
+      "Traversable rebuilt (height-map): candidates=%zu kept=%zu min_region=%d",
+      candidates.size(), traversable_cells_.size(), min_region);
     publishCellSetMarker(
       traversable_cells_, traversable_marker_pub_, "traversable_cells", 0.20F, 0.95F, 0.55F,
       0.55F);
@@ -874,6 +1117,50 @@ private:
   {
     if (!isInsideMetricBounds(idx)) {
       return false;
+    }
+
+    // 高度图模型：只有"站立层"及其合法延伸才算可通行。
+    // 与 rebuildDerivedLayers 使用同一判据，避免规划走进生成时判为不可通的格子。
+    if (!height_map_.empty()) {
+      const int z_stand = heightAt(colKey(idx.x, idx.y));
+      if (z_stand == std::numeric_limits<int>::min()) {
+        return false;          // 空白列
+      }
+      const int rise = maxNeighbourRise(idx.x, idx.y, z_stand);
+      const int blocked_cells = std::max(1, static_cast<int>(
+        get_parameter("step_blocked_cells").as_int()));
+      if (rise < 0 || rise >= blocked_cells) {
+        return false;          // 无已知邻居或高度突变
+      }
+      // 严格只允许该列自己的站立层。原先用 robot_radius 容差，会让 A* 走到
+      // 相邻列的非站立层，视觉上就是"路径跑到绿色格子外面/空白区"。
+      if (idx.z != z_stand) {
+        return false;
+      }
+      if (isOccupiedCell(idx)) {
+        return false;
+      }
+      if (preblocked_cells_.count(idx)) {
+        return false;
+      }
+      // 车体半径碰撞检查：同高及上方、半径圆内的任何占据或禁行都拒绝。
+      // 这一分支之前漏掉了半径检查，导致路径可以贴着墙走（直线简化后更危险）。
+      const double r = octree_->getResolution();
+      const int n = std::max(1, static_cast<int>(std::ceil(robot_radius / r)));
+      const double radius_sq = robot_radius * robot_radius;
+      for (int dx = -n; dx <= n; ++dx) {
+        for (int dy = -n; dy <= n; ++dy) {
+          const double d2 = static_cast<double>(dx * dx + dy * dy) * r * r;
+          if (d2 > radius_sq || (dx == 0 && dy == 0)) {
+            continue;
+          }
+          const GridIndex near{idx.x + dx, idx.y + dy, idx.z};
+          if (isOccupiedCell(near) || preblocked_cells_.count(near)) {
+            return false;
+          }
+        }
+      }
+      return true;
     }
 
     if (require_ground_support &&
@@ -994,6 +1281,68 @@ private:
     return dirs;
   }
 
+  // 视线检测：a 到 b 之间按体素步进采样，全部可通行才返回 true
+  bool lineOfSight(
+    const GridIndex & a, const GridIndex & b, double robot_radius,
+    bool require_ground_support, bool strict_direct_ground_support,
+    int support_xy_radius_cells, int support_depth_cells) const
+  {
+    const int steps = std::max(
+      std::abs(b.x - a.x), std::max(std::abs(b.y - a.y), std::abs(b.z - a.z)));
+    if (steps <= 1) {
+      return true;
+    }
+    // Dense sampling: half-cell steps so a diagonal segment cannot skip a
+    // blocking voxel between lattice points.
+    const double length = std::sqrt(
+      static_cast<double>((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) +
+      (b.z - a.z) * (b.z - a.z)));
+    const int dense = std::max(2, static_cast<int>(std::ceil(length * 2.0)));
+    for (int i = 1; i < dense; ++i) {
+      const double t = static_cast<double>(i) / dense;
+      const GridIndex c{
+        static_cast<int>(std::lround(a.x + (b.x - a.x) * t)),
+        static_cast<int>(std::lround(a.y + (b.y - a.y) * t)),
+        static_cast<int>(std::lround(a.z + (b.z - a.z) * t))};
+      if (!isCellTraversable(
+          c, robot_radius, require_ground_support, strict_direct_ground_support,
+          support_xy_radius_cells, support_depth_cells))
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // 贪心路径简化：从当前锚点出发，找到最远可直达的点作为下一锚点
+  std::vector<GridIndex> simplifyPath(
+    const std::vector<GridIndex> & cells, double robot_radius,
+    bool require_ground_support, bool strict_direct_ground_support,
+    int support_xy_radius_cells, int support_depth_cells) const
+  {
+    if (cells.size() < 3) {
+      return cells;
+    }
+    std::vector<GridIndex> out;
+    out.push_back(cells.front());
+    std::size_t anchor = 0;
+    while (anchor + 1 < cells.size()) {
+      std::size_t best = anchor + 1;
+      // 从最远处往回找第一个可直达的点
+      for (std::size_t j = cells.size() - 1; j > anchor + 1; --j) {
+        if (lineOfSight(cells[anchor], cells[j], robot_radius, require_ground_support,
+            strict_direct_ground_support, support_xy_radius_cells, support_depth_cells))
+        {
+          best = j;
+          break;
+        }
+      }
+      out.push_back(cells[best]);
+      anchor = best;
+    }
+    return out;
+  }
+
   std::vector<GridIndex> reconstructPath(
     const std::unordered_map<GridIndex, GridIndex, GridIndexHash> & came_from,
     GridIndex current) const
@@ -1020,6 +1369,8 @@ private:
     const int support_depth_cells = get_parameter("ground_support_depth_cells").as_int();
     const bool enable_preblocked_costmap = get_parameter("enable_preblocked_costmap").as_bool();
     const double preblocked_costmap_weight = get_parameter("preblocked_costmap_weight").as_double();
+    const bool enable_turn_penalty = get_parameter("enable_turn_penalty").as_bool();
+    const double turn_penalty_weight = get_parameter("turn_penalty_weight").as_double();
     const std::string frame_id = get_parameter("frame_id").as_string();
 
     const GridIndex start_raw = worldToGrid(
@@ -1058,57 +1409,104 @@ private:
         p.x(), p.y(), p.z());
     }
 
-    std::priority_queue<QueueNode, std::vector<QueueNode>, QueueNodeCompare> open_set;
-    std::unordered_map<GridIndex, double, GridIndexHash> g_score;
-    std::unordered_map<GridIndex, GridIndex, GridIndexHash> came_from;
-    std::unordered_set<GridIndex, GridIndexHash> closed_set;
+    // ---- 状态含来向的 A* ----
+    using StateG = std::unordered_map<StateKey, double, StateKeyHash>;
+    using StateParent = std::unordered_map<StateKey, StateKey, StateKeyHash>;
+    struct SQueue
+    {
+      StateKey key;
+      double f;
+      double g;
+    };
+    struct SQueueCompare
+    {
+      bool operator()(const SQueue & a, const SQueue & b) const {return a.f > b.f;}
+    };
+    std::priority_queue<SQueue, std::vector<SQueue>, SQueueCompare> open_set;
+    StateG g_score;
+    StateParent came_from;
+    std::unordered_set<StateKey, StateKeyHash> closed_set;
 
-    g_score[start] = 0.0;
-    open_set.push(QueueNode{start, euclidean(start, goal), 0.0});
+    const auto make_state = [](const GridIndex & pos, const GridIndex & dir) {
+        return StateKey{pos.x, pos.y, pos.z, dir.x, dir.y, dir.z};
+      };
+    // 起始状态：来向 0 → 第一步不计转向
+    const StateKey start_state = make_state(start, GridIndex{0, 0, 0});
+    g_score[start_state] = 0.0;
+    open_set.push(SQueue{start_state, euclidean(start, goal), 0.0});
 
     const std::vector<GridIndex> directions = make26Directions();
     int iters = 0;
+    const int max_states = std::max(200000, max_iterations * 4);
 
-    while (!open_set.empty() && iters < max_iterations) {
-      const QueueNode current = open_set.top();
+    while (!open_set.empty() && iters < max_states) {
+      const SQueue current = open_set.top();
       open_set.pop();
       ++iters;
 
-      if (closed_set.find(current.idx) != closed_set.end()) {
+      if (closed_set.find(current.key) != closed_set.end()) {
         continue;
       }
-      closed_set.insert(current.idx);
+      closed_set.insert(current.key);
 
-      if (current.idx == goal) {
-        const auto cells = reconstructPath(came_from, current.idx);
+      const GridIndex current_pos{current.key.x, current.key.y, current.key.z};
+      if (current_pos == goal) {
+        // 回溯：从当前状态一路回到起点，按位置收集
+        std::vector<GridIndex> cells;
+        StateKey cursor = current.key;
+        while (true) {
+          cells.push_back(GridIndex{cursor.x, cursor.y, cursor.z});
+          const auto parent = came_from.find(cursor);
+          if (parent == came_from.end()) {
+            break;
+          }
+          cursor = parent->second;
+        }
+        std::reverse(cells.begin(), cells.end());
+        const std::size_t raw_size = cells.size();
+        if (get_parameter("enable_path_simplify").as_bool()) {
+          cells = simplifyPath(
+            cells, robot_radius, require_ground_support, strict_direct_ground_support,
+            support_xy_radius_cells, support_depth_cells);
+        }
         publishPath(cells, frame_id);
-        RCLCPP_INFO(get_logger(), "A* path found in %d iterations. waypoints=%zu", iters, cells.size());
+        RCLCPP_INFO(
+          get_logger(), "A* path found in %d states. raw=%zu simplified=%zu",
+          iters, raw_size, cells.size());
         return true;
       }
 
+      const GridIndex in_dir{current.key.dx, current.key.dy, current.key.dz};
       for (const auto & d : directions) {
-        GridIndex nbr{current.idx.x + d.x, current.idx.y + d.y, current.idx.z + d.z};
-        if (closed_set.find(nbr) != closed_set.end()) {
-          continue;
-        }
+        const GridIndex nbr{current_pos.x + d.x, current_pos.y + d.y, current_pos.z + d.z};
         if (!isCellTraversable(
             nbr, robot_radius, require_ground_support, strict_direct_ground_support,
             support_xy_radius_cells, support_depth_cells))
         {
           continue;
         }
-        const double step_cost = euclidean(current.idx, nbr);
-        double tentative_g = current.g + step_cost;
+        const StateKey nbr_state = make_state(nbr, d);
+        if (closed_set.find(nbr_state) != closed_set.end()) {
+          continue;
+        }
+        double tentative_g = current.g + euclidean(current_pos, nbr);
         if (enable_preblocked_costmap) {
           tentative_g += preblocked_costmap_weight * getPreblockedCost(nbr);
         }
-
-        auto g_it = g_score.find(nbr);
+        // 转向惩罚：与来向不同才计费（起始状态来向为 0，不计）
+        if (enable_turn_penalty && !(in_dir.x == 0 && in_dir.y == 0 && in_dir.z == 0)) {
+          if (in_dir.x != d.x || in_dir.y != d.y || in_dir.z != d.z) {
+            const bool planar_turn = (in_dir.x != d.x) || (in_dir.y != d.y);
+            if (planar_turn) {
+              tentative_g += turn_penalty_weight;
+            }
+          }
+        }
+        auto g_it = g_score.find(nbr_state);
         if (g_it == g_score.end() || tentative_g < g_it->second) {
-          came_from[nbr] = current.idx;
-          g_score[nbr] = tentative_g;
-          const double f = tentative_g + euclidean(nbr, goal);
-          open_set.push(QueueNode{nbr, f, tentative_g});
+          came_from[nbr_state] = current.key;
+          g_score[nbr_state] = tentative_g;
+          open_set.push(SQueue{nbr_state, tentative_g + euclidean(nbr, goal), tentative_g});
         }
       }
     }
@@ -1175,6 +1573,10 @@ private:
   std::shared_ptr<octomap::OcTree> octree_;
   std::unordered_set<GridIndex, GridIndexHash> traversable_cells_;
   std::unordered_set<GridIndex, GridIndexHash> preblocked_cells_;
+  std::unordered_map<int64_t, int> height_map_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
+  rclcpp::TimerBase::SharedPtr rebuild_timer_;
+  bool pending_rebuild_ = false;
   std::unordered_set<GridIndex, GridIndexHash> external_preblocked_cells_;
   std::unordered_map<GridIndex, double, GridIndexHash> preblocked_costmap_;
   std::uint64_t last_octomap_hash_{0};

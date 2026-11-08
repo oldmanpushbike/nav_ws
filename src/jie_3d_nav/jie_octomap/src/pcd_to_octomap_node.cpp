@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <cmath>
+#include <cstdint>
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
@@ -33,9 +34,16 @@ public:
     declare_parameter<double>("voxel_downsample_m", 0.0);
     declare_parameter<int>("min_points_per_voxel", 3);
     declare_parameter<int>("min_cluster_voxels", 4);
+
     // Deprecated compatibility parameters. Kept declared so existing launch files still work.
+    // Height band for the NAVIGATION layer, relative to the floor (z = 0 after
+    // leveling). Keeps ceilings, table tops and rooftop clutter out of the
+    // occupancy grid without deleting them from the localization PCD.
     declare_parameter<double>("min_z", -1.0e9);
     declare_parameter<double>("max_z", 1.0e9);
+    declare_parameter<double>("floor_z", 0.0);
+    declare_parameter<double>("navigation_max_height", 1.5);
+    declare_parameter<bool>("auto_crop_by_height", true);
 
     octomap_pub_ = create_publisher<octomap_msgs::msg::Octomap>(
       get_parameter("octomap_topic").as_string(), rclcpp::QoS(1).transient_local().reliable());
@@ -112,10 +120,22 @@ private:
     const int min_cluster_voxels =
       std::max(1, static_cast<int>(get_parameter("min_cluster_voxels").as_int()));
 
+    // Crop the occupancy layer to a floor-relative height band. Localization
+    // keeps using the untouched PCD, so ceiling removal cannot degrade ICP.
+    const bool auto_crop = get_parameter("auto_crop_by_height").as_bool();
+    const double floor_z = get_parameter("floor_z").as_double();
+    const double nav_top = floor_z + get_parameter("navigation_max_height").as_double();
+    const double nav_bottom = floor_z - 0.30;  // keep a thin slab under the floor
+    std::size_t cropped_out = 0;
+
     std::unordered_map<Key, std::size_t, KeyHash> voxel_counts;
     voxel_counts.reserve(point_cloud.points.size());
     for (const auto & point : point_cloud.points) {
       if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) continue;
+      if (auto_crop && (point.z > nav_top || point.z < nav_bottom)) {
+        ++cropped_out;
+        continue;
+      }
       octomap::OcTreeKey raw_key;
       if (!tree_->coordToKeyChecked(
           point.x, point.y, point.z,
@@ -217,11 +237,12 @@ private:
     publishMap();
     RCLCPP_INFO(
       get_logger(),
-      "Loaded PCD file: %s, source_points=%zu, counted_voxels=%zu, kept_voxels=%zu, "
-      "removed_small_cluster_voxels=%zu, occupied_voxels=%zu, min_points_per_voxel=%d, "
-      "min_cluster_voxels=%d",
-      pcd_file.c_str(), point_cloud.points.size(), voxel_counts.size(), inserted_count,
-      removed_cluster_voxels, tree_->size(), min_points_per_voxel, min_cluster_voxels);
+      "Loaded PCD file: %s, source_points=%zu, height_cropped_points=%zu, counted_voxels=%zu, "
+      "kept_voxels=%zu, removed_small_cluster_voxels=%zu, occupied_voxels=%zu, "
+      "min_points_per_voxel=%d, min_cluster_voxels=%d, auto_crop=%s, nav_band=%.2f..%.2f",
+      pcd_file.c_str(), point_cloud.points.size(), cropped_out, voxel_counts.size(), inserted_count,
+      removed_cluster_voxels, tree_->size(), min_points_per_voxel, min_cluster_voxels,
+      auto_crop ? "true" : "false", nav_bottom, nav_top);
   }
 
   void publishMap()
