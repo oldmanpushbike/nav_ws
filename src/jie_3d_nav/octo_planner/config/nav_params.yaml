@@ -19,6 +19,8 @@ d1_controller:
     tracking_debug_view_frequency: 10.0
     # Tuned for a first low-speed, smooth run on Go2-W. Raise only after on-robot validation.
     lookahead_distance: 0.45
+    cruise_speed: 0.35
+    goal_slowdown_radius: 0.6
     linear_gain: 0.8
     lateral_gain: 0.5
     heading_gain: 0.5

@@ -26,3 +26,12 @@
 #services .svc{font-size:.78rem;padding:4px 10px;border-radius:10px;border:1px solid rgba(147,181,196,.35);background:rgba(10,18,24,.6)}
 #services .svc.up{border-color:#69d17a;color:#aef0bb}
 #services .svc.down{border-color:#e48080;color:#ffc9c9}
+
+/* 全屏模式：隐藏侧栏，视口铺满窗口（iOS 等不支持 Fullscreen API 时使用） */
+body.viewport-max aside{display:none}
+body.viewport-max main{grid-template-columns:1fr}
+body.viewport-max #viewport{height:calc(100vh - 60px)}
+
+/* 原生全屏时的视口样式 */
+#viewport:fullscreen{width:100vw;height:100vh;background:#091116}
+#viewport:fullscreen canvas{width:100%!important;height:100%!important;display:block}

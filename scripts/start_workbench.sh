@@ -16,11 +16,25 @@ export LD_LIBRARY_PATH="$WS/third_party/unitree_sdk2/install/lib:${LD_LIBRARY_PA
 # Override with: GO2W_WEB_BIND=127.0.0.1 bash scripts/start_workbench.sh   (local only)
 #           or: GO2W_WEB_BIND=10.0.0.5   bash scripts/start_workbench.sh   (one address)
 export GO2W_WEB_BIND="${GO2W_WEB_BIND:-0.0.0.0}"
+# 工作台（建图/定位）页面默认也只监听本机；设为 0.0.0.0 让手机能看到建图页面。
+# 只影响网页访问，不改变 ROS 通信。
+export GO2W_WORKBENCH_BIND="${GO2W_WORKBENCH_BIND:-0.0.0.0}"
 if [ "$GO2W_WEB_BIND" != "127.0.0.1" ]; then
   LAN_IPS=$(ip -br -4 addr show scope global 2>/dev/null | awk '{print $3}' | cut -d/ -f1 | tr '\n' ' ')
   echo "[workbench] 导航网页/rosbridge 绑定: $GO2W_WEB_BIND" >&2
   [ -n "$LAN_IPS" ] && echo "[workbench] 本机可用地址: $LAN_IPS" >&2
+  echo "[workbench] 建图/定位工作台: http://<上列地址>:8090/" >&2
   echo "[workbench] 手机请访问 http://<上列地址>:8081/ ，网页内 rosbridge 为 ws://<同一地址>:9090" >&2
   echo "[workbench] 注意: 9090 无认证，仅限可信局域网，建议用防火墙限制来源" >&2
 fi
+# 启动前检查端口占用：残留进程会让 Python 直接抛 "Address already in use"，
+# 这里提前给出可执行的清理命令，而不是一串 traceback。
+WB_PORT="${GO2W_WORKBENCH_PORT:-8090}"
+if ss -ltn 2>/dev/null | awk -v p=":$WB_PORT" '$4 ~ p"$"' | grep -q .; then
+  echo "✖ 端口 $WB_PORT 已被占用：" >&2
+  ss -ltnp 2>/dev/null | awk -v p=":$WB_PORT" '$4 ~ p"$"' >&2
+  echo "  请先执行：pkill -f workbench_server.py   然后重试" >&2
+  exit 1
+fi
+
 exec python3 "$WS/scripts/workbench_server.py" "$@"

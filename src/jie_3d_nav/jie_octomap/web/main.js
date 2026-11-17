@@ -1824,9 +1824,10 @@ if (applyRadiusBtn) {
       name: "/rosapi/set_param",
       serviceType: "rosapi/SetParam",
     });
+    // rosapi_msgs/SetParam 只有 name / value 两个字段；
+    // name 要用 "<节点名>/<参数名>" 的完整形式。
     const request = new ROSLIB.ServiceRequest({
-      node: "/jie_path_node",
-      name: "robot_radius",
+      name: "/jie_path_node/robot_radius",
       value: value,
     });
     setParam.callService(request, (result) => {

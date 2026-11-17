@@ -627,10 +627,42 @@ def ros_cloud(state):
         rclpy.shutdown()
 
 
+def _local_ipv4_addresses():
+    """本机所有非回环 IPv4 地址，不依赖第三方库。"""
+    addrs = set()
+    try:
+        import subprocess
+        out = subprocess.run(['ip', '-br', '-4', 'addr', 'show', 'scope', 'global'],
+                             capture_output=True, text=True, timeout=2)
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            for token in parts[2:]:
+                if '/' in token:
+                    addrs.add(token.split('/')[0])
+    except Exception:
+        pass
+    return addrs
+
+
 class Handler(BaseHTTPRequestHandler):
+    # 允许访问的 Host 白名单；由 --bind 决定：
+    #   绑定 127.0.0.1        → 只允许本机访问（默认，最安全）
+    #   绑定 0.0.0.0 或具体网卡 → 允许局域网地址访问（手机可用）
+    allowed_hosts = {'localhost', '127.0.0.1'}
+
     def local_host(self):
         host = urlparse('http://' + self.headers.get('Host', '')).hostname
-        return host in ('localhost', '127.0.0.1')
+        return bool(host) and host in self.allowed_hosts
+
+    @staticmethod
+    def build_allowed_hosts(bind_addr):
+        hosts = {'localhost', '127.0.0.1', '::1'}
+        if bind_addr in ('0.0.0.0', '::', ''):
+            for addr in _local_ipv4_addresses():
+                hosts.add(addr)
+        else:
+            hosts.add(bind_addr)
+        return hosts
 
     def reply(self, code, payload):
         raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
@@ -640,9 +672,57 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _static_file(self):
+        """解析静态文件路径，返回 (path_obj, root_obj) 或 (None, None)。"""
+        path = urlparse(self.path).path
+        if path.startswith('/vendor/'):
+            root = WS / 'src/jie_3d_nav/jie_octomap/web/vendor'
+            file = WS / 'src/jie_3d_nav/jie_octomap/web' / path.lstrip('/')
+        else:
+            root = WEB
+            file = WEB / ('index.html' if path == '/' else path.lstrip('/'))
+        return file, root
+
+    def _send_static_head(self, file):
+        import mimetypes
+        self.send_response(200)
+        self.send_header('Content-Type', mimetypes.guess_type(file)[0] or 'application/octet-stream')
+        self.send_header('Content-Length', str(file.stat().st_size))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+
+    def do_HEAD(self):
+        """部分手机浏览器/预取使用 HEAD，缺省实现会返回 501。"""
+        if not self.local_host():
+            self.send_response(403)
+            self.end_headers()
+            return
+        path = urlparse(self.path).path
+        if path.startswith('/api/'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            return
+        file, root = self._static_file()
+        if not file.resolve().is_relative_to(root.resolve()) or not file.is_file():
+            self.send_response(404)
+            self.end_headers()
+            return
+        self._send_static_head(file)
+
+    def do_OPTIONS(self):
+        """跨域预检：允许同源请求，避免手机端因预检失败而 501。"""
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.end_headers()
+
     def do_GET(self):
         if not self.local_host():
-            return self.reply(403, {'error': '仅允许 localhost / 127.0.0.1'})
+            host = urlparse('http://' + self.headers.get('Host', '')).hostname
+            return self.reply(403, {'error': f'拒绝访问：{host} 不在允许列表；'
+                                             '请用启动时打印的局域网地址访问'})
         path = urlparse(self.path).path
         if path == '/api/status':
             return self.reply(200, self.server.state.status())
@@ -705,17 +785,14 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.state.lock:
                 cloud = self.server.state.cloud
             return self.reply(200, cloud)
-        if path.startswith('/vendor/'):
-            file = WS / 'src/jie_3d_nav/jie_octomap/web' / path.lstrip('/')
-            root = WS / 'src/jie_3d_nav/jie_octomap/web/vendor'
-        else:
-            root = WEB
-            file = WEB / ('index.html' if path == '/' else path.lstrip('/'))
+        file, root = self._static_file()
         if not file.resolve().is_relative_to(root.resolve()) or not file.is_file():
             return self.reply(404, {'error': 'not found'})
         import mimetypes
         self.send_response(200)
         self.send_header('Content-Type', mimetypes.guess_type(file)[0] or 'application/octet-stream')
+        self.send_header('Content-Length', str(file.stat().st_size))
+        self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         self.wfile.write(file.read_bytes())
 
@@ -743,6 +820,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8090)
+    parser.add_argument('--bind', default=os.environ.get('GO2W_WORKBENCH_BIND', '127.0.0.1'),
+                        help='工作台监听地址；设为 0.0.0.0 可让手机访问（仅限可信网络）')
     parser.add_argument('--no-ros', action='store_true', help='仅测试网页，不订阅点云')
     args = parser.parse_args()
     state = Workbench()
@@ -754,7 +833,11 @@ def main():
             except Exception as exc:
                 state.error = f'点云订阅失败: {exc}'
         threading.Thread(target=subscribe, daemon=True).start()
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    Handler.allowed_hosts = Handler.build_allowed_hosts(args.bind)
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    if args.bind not in ('127.0.0.1', 'localhost'):
+        print(f'[workbench] 工作台监听 {args.bind}:{args.port}（可从局域网访问，'
+              '注意无认证，仅限可信网络）', flush=True)
     server.state = state
     print(f'工作台: http://127.0.0.1:{args.port}', flush=True)
     try:

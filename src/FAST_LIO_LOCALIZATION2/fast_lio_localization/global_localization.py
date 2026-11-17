@@ -41,6 +41,11 @@ class FastLIOLocalization(Node):
         self.auto_last_attempt = 0.0
         self.auto_target = None
         self.tracking_failures = 0
+        # 失效可恢复：不再把 initialized 永久置 False。
+        # 跟踪失败只降级状态，持续失败超过 recover_timeout 才回到搜索/等待。
+        self.tracking_degraded = False
+        self.last_good_localization = 0.0
+        self.consecutive_rejects = 0
         self.last_fitness = 0.0
         self.last_localization_stamp = 0.0
         self.scan_received_at = 0.0
@@ -55,6 +60,8 @@ class FastLIOLocalization(Node):
                 ("min_correspondences", 100),
                 ("max_correction_translation", 0.5),
                 ("max_correction_angle_deg", 10.0),
+                ("recover_timeout", 10.0),
+                ("reject_tolerance", 3),
                 ("map_voxel_size", 0.4),
                 ("scan_voxel_size", 0.1),
                 ("freq_localization", 0.5),
@@ -162,22 +169,19 @@ class FastLIOLocalization(Node):
     def global_localization(self, pose_estimation):
         if (time.monotonic() - self.scan_received_at > 2.0 or
                 time.monotonic() - self.odom_received_at > 2.0):
-            if self.get_parameter('automatic_initialization').value:
-                self.initialized = False
-                self.auto_candidate = None
-                self.auto_confirmations = 0
+            # 传感器中断：保持 initialized，仅标记降级，传感器恢复后继续尝试
+            self.tracking_degraded = True
             self.pub_status.publish(String(data=json.dumps(dict(
-                accepted=False, fitness=0, stamp=time.time(), reason='雷达点云或里程计已中断'))))
+                accepted=False, fitness=0, stamp=time.time(), degraded=True,
+                reason='雷达点云或里程计已中断（保持定位状态，等待恢复）'))))
             return
         scan_tobe_mapped = copy.copy(self.cur_scan)
         global_map_in_FOV = self.crop_global_map_in_FOV(pose_estimation)
         if len(scan_tobe_mapped.points) < 30 or len(global_map_in_FOV.points) < 30:
-            if self.get_parameter('automatic_initialization').value:
-                self.initialized = False
-                self.auto_candidate = None
-                self.auto_confirmations = 0
+            self.tracking_degraded = True
             self.pub_status.publish(String(data=json.dumps(dict(
-                accepted=False, fitness=0, stamp=time.time(), reason='有效点数不足'))))
+                accepted=False, fitness=0, stamp=time.time(), degraded=True,
+                reason='有效点数不足（保持定位状态，等待恢复）'))))
             return
         
         # Coarse-to-fine ICP: the fine registration must start from the
@@ -200,12 +204,33 @@ class FastLIOLocalization(Node):
             accepted=bool(fitness > threshold), fitness=float(fitness),
             threshold=float(threshold), stamp=time.time(),
             transform=transformation.tolist() if fitness > threshold else None))))
+        now = time.monotonic()
         if fitness > threshold:
             self.T_map_to_odom = transformation
             self.publish_odom(transformation)
+            self.consecutive_rejects = 0
+            self.last_good_localization = now
+            if self.tracking_degraded:
+                self.tracking_degraded = False
+                self.get_logger().info("Localization recovered.")
         else:
+            self.consecutive_rejects += 1
+            self.tracking_degraded = True
             self.get_logger().warn(
-                f"Localization rejected: fitness={fitness:.3f} < threshold={threshold:.3f}")
+                f"Localization rejected: fitness={fitness:.3f} < threshold={threshold:.3f} "
+                f"(rejects={self.consecutive_rejects})")
+            # 只有持续失败超过 recover_timeout 才真正放弃，避免一次抖动就报废。
+            recover_timeout = self.get_parameter('recover_timeout').value
+            if now - self.last_good_localization > recover_timeout:
+                if self.get_parameter('automatic_initialization').value:
+                    self.initialized = False
+                    self.auto_candidate = None
+                    self.auto_confirmations = 0
+                    self.get_logger().warn(
+                        f"Localization lost for {recover_timeout:.0f}s; restarting global search.")
+                else:
+                    self.get_logger().warn(
+                        f"Localization lost for {recover_timeout:.0f}s; waiting for recovery.")
 
 
     def voxel_down_sample(self, pcd, voxel_size):
@@ -248,6 +273,9 @@ class FastLIOLocalization(Node):
         """上游逻辑恢复：initial pose 直接作为 map->odom 初值。"""
         initial_pose = self.pose_to_mat(msg.pose.pose)
         self.initialized = True
+        self.tracking_degraded = False
+        self.consecutive_rejects = 0
+        self.last_good_localization = time.monotonic()
         self.get_logger().info(
             "Initial pose received; waiting for ICP acceptance before treating localization as valid.")
 
@@ -299,6 +327,9 @@ class FastLIOLocalization(Node):
                 if self.auto_confirmations >= 1:
                     self.T_map_to_odom = t
                     self.initialized = True
+                    self.tracking_degraded = False
+                    self.consecutive_rejects = 0
+                    self.last_good_localization = time.monotonic()
                     # Run normal tracking on a current scan before publishing a transform.
                     self.global_localization(t)
             except Exception as exc:

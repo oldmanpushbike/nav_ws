@@ -53,7 +53,9 @@ public:
     declare_parameter<double>("robot_center_offset_z", 0.0);
     declare_parameter<bool>("require_start_command", true);
     declare_parameter<double>("control_frequency", 20.0);
-    declare_parameter<double>("lookahead_distance", 0.20);
+    declare_parameter<double>("lookahead_distance", 0.45);
+    declare_parameter<double>("cruise_speed", 0.35);
+    declare_parameter<double>("goal_slowdown_radius", 0.6);
     declare_parameter<double>("tracking_point_reached_xy_tolerance", 0.20);
     declare_parameter<double>("tracking_point_marker_scale", 0.28);
     declare_parameter<bool>("enable_tracking_debug_view", true);
@@ -350,36 +352,50 @@ private:
       return;
     }
 
-    geometry_msgs::msg::Twist cmd_vel;
-    const double linear_gain = get_parameter("linear_gain").as_double();
-    const double lateral_gain = get_parameter("lateral_gain").as_double();
-    const double heading_gain = get_parameter("heading_gain").as_double();
-    const double cross_track_angular_gain =
-      get_parameter("cross_track_angular_gain").as_double();
-    const bool enable_lateral_motion = get_parameter("enable_lateral_motion").as_bool();
-    const double heading_error = std::atan2(target.base_y, std::max(1.0e-6, target.base_x));
+    // ---- 标准 Pure Pursuit ----
+    // 只用朝向误差决定角速度，曲率 κ = 2 sin(α) / L，ω = v · κ。
+    // 旧实现同时用 heading_error 和 base_y 两个增益修正横向误差，互相叠加形成
+    // 正反馈，造成左右摇摆。也不再使用横向平移（legged-wheel 侧移更易诱发摆动）。
+    const double lookahead = std::max(0.15, get_parameter("lookahead_distance").as_double());
+    const double target_dist = std::hypot(target.base_x, target.base_y);
+    const double alpha = std::atan2(target.base_y, std::max(1.0e-6, target.base_x));
+
+    // 距离越近减速，避免过冲
+    const double slow_radius = std::max(0.2, get_parameter("goal_slowdown_radius").as_double());
+    double speed_scale = 1.0;
+    if (target_dist < slow_radius) {
+      speed_scale = std::max(0.35, target_dist / slow_radius);
+    }
     const double max_linear = std::min(
       get_parameter("max_linear_speed").as_double(), runtime_max_linear_);
-    cmd_vel.linear.x = clamp(target.base_x * linear_gain, -max_linear, max_linear);
-    if (enable_lateral_motion) {
-      cmd_vel.linear.y = clamp(
-        target.base_y * lateral_gain,
-        -get_parameter("max_lateral_speed").as_double(),
-        get_parameter("max_lateral_speed").as_double());
-    } else {
-      cmd_vel.linear.y = 0.0;
-    }
+    const double desired_speed = get_parameter("cruise_speed").as_double() * speed_scale;
+
+    // 朝向误差大时比例降低前进速度（转弯优先）
+    const double abs_alpha = std::abs(alpha);
+    const double angle_speed_factor = abs_alpha > 0.6 ? 0.45 : (abs_alpha > 0.3 ? 0.7 : 1.0);
+
     const double max_angular = std::min(
       get_parameter("max_angular_speed").as_double(), runtime_max_angular_);
-    cmd_vel.angular.z = clamp(
-      heading_error * heading_gain + target.base_y * cross_track_angular_gain,
-      -max_angular, max_angular);
+    geometry_msgs::msg::Twist cmd_vel;
+    cmd_vel.linear.x = clamp(desired_speed * angle_speed_factor, 0.0, max_linear);
+    cmd_vel.linear.y = 0.0;   // 纯追踪不使用横向平移
+
+    // κ = 2 sin(α) / L ；ω = v · κ
+    const double curvature = 2.0 * std::sin(alpha) / lookahead;
+    double omega = cmd_vel.linear.x * curvature;
+    // 低速时保留一个最小转向能力，避免完全不动
+    if (std::abs(omega) < 0.05 && abs_alpha > 0.15) {
+      omega = std::copysign(0.05, alpha);
+    }
+    cmd_vel.angular.z = clamp(omega, -max_angular, max_angular);
+    const double heading_error = alpha;
     // Large heading error: rotate in place first. Commanding forward + lateral +
     // turn at once makes legged-wheel bases lurch and overshoot.
     const double turn_in_place = get_parameter("turn_in_place_angle_deg").as_double() * M_PI / 180.0;
     if (std::abs(heading_error) > turn_in_place) {
       const double rotate_only = clamp(
-        heading_error * heading_gain, -get_parameter("max_angular_speed").as_double(),
+        heading_error * get_parameter("heading_gain").as_double(),
+        -get_parameter("max_angular_speed").as_double(),
         get_parameter("max_angular_speed").as_double());
       geometry_msgs::msg::Twist turning;
       turning.angular.z = applyDeadband(rotate_only, get_parameter("angular_deadband").as_double());
@@ -471,25 +487,36 @@ private:
 
     const double reached_tolerance =
       get_parameter("tracking_point_reached_xy_tolerance").as_double();
-    const double target_dist = xyDistanceToPlanPoint(robot_pose, target_index_);
-    if (target_dist < reached_tolerance && target_index_ < static_cast<int>(global_plan_.size()) - 1) {
-      int next_index = target_index_;
-      for (int i = target_index_ + 1; i < static_cast<int>(global_plan_.size()); ++i) {
-        if (xyDistanceToPlanPoint(robot_pose, i) > reached_tolerance) {
-          next_index = i;
-          break;
-        }
-        if (i == static_cast<int>(global_plan_.size()) - 1) {
-          next_index = i;
-        }
+    const double lookahead = std::max(0.1, get_parameter("lookahead_distance").as_double());
+
+    // 起点索引：从 target_index 起，找"离机器人最近的路径顶点"，而不是简单跳过
+    // 容差内的点。旧写法在机器人正好站在起点时会跳到第 1 个顶点，随后从该顶点
+    // 插值 0.45 m 得到的是几米外的位置（实测 5.7 m），导致蓝球远离并撞墙。
+    int base_index = target_index_;
+    double best_dist = xyDistanceToPlanPoint(robot_pose, base_index);
+    for (int i = target_index_; i < static_cast<int>(global_plan_.size()); ++i) {
+      const double d = xyDistanceToPlanPoint(robot_pose, i);
+      if (d <= best_dist) {
+        best_dist = d;
+        base_index = i;
       }
-      if (next_index != target_index_) {
-        target_index_ = next_index;
-        publishTrackingPointMarker();
+      // 一旦开始远离（路径向前延伸），就停止
+      if (d > best_dist + reached_tolerance) {
+        break;
       }
     }
 
-    const auto & target_point = global_plan_[static_cast<std::size_t>(target_index_)].pose.position;
+    // 纯追踪：沿路径弧长走到 lookahead 距离处，用插值点作为跟踪目标。
+    // 必须在折线上插值：路径简化后单段可能有数米长，直接取顶点会让蓝球跳到很远
+    // （实测出现 30 m 的目标），导致方向误差被放大并直接撞墙。
+    int reached_index = base_index;
+    geometry_msgs::msg::Point target_point;
+    if (!interpolateAlongPlan(base_index, lookahead, target_point, reached_index)) {
+      return false;
+    }
+    // 蓝球画在插值得到的实际前视点上，而不是稀疏顶点
+    publishTrackingPointMarker(target_point);
+
     const double dx_map = target_point.x - robot_pose.x;
     const double dy_map = target_point.y - robot_pose.y;
     const double cos_yaw = std::cos(robot_pose.yaw);
@@ -529,6 +556,40 @@ private:
     return false;
   }
 
+  // 沿折线累计弧长，返回自 start_index 起弧长 arc_len 处的插值点（含跨越多个稀疏段）。
+  // 简化后的路径可能只有几米一段，直接取顶点会让前视点跳出很远，这里做线性插值。
+  bool interpolateAlongPlan(int start_index, double arc_len, geometry_msgs::msg::Point & out,
+                            int & reached_index) const
+  {
+    const int n = static_cast<int>(global_plan_.size());
+    if (n == 0) {
+      return false;
+    }
+    if (start_index >= n - 1) {
+      out = global_plan_.back().pose.position;
+      reached_index = n - 1;
+      return true;
+    }
+    double remaining = std::max(0.0, arc_len);
+    for (int i = start_index; i < n - 1; ++i) {
+      const auto & a = global_plan_[static_cast<std::size_t>(i)].pose.position;
+      const auto & b = global_plan_[static_cast<std::size_t>(i + 1)].pose.position;
+      const double seg = std::hypot(b.x - a.x, b.y - a.y);
+      if (seg >= remaining && seg > 1e-6) {
+        const double t = remaining / seg;
+        out.x = a.x + (b.x - a.x) * t;
+        out.y = a.y + (b.y - a.y) * t;
+        out.z = a.z + (b.z - a.z) * t;
+        reached_index = i;
+        return true;
+      }
+      remaining -= seg;
+    }
+    out = global_plan_.back().pose.position;
+    reached_index = n - 1;
+    return true;
+  }
+
   double xyDistanceToPlanPoint(const RobotPose2D & robot_pose, int index) const
   {
     const auto & point = global_plan_[static_cast<std::size_t>(index)].pose.position;
@@ -552,6 +613,29 @@ private:
     marker.type = visualization_msgs::msg::Marker::SPHERE;
     marker.action = visualization_msgs::msg::Marker::ADD;
     marker.pose = global_plan_[static_cast<std::size_t>(target_index_)].pose;
+    const double scale = get_parameter("tracking_point_marker_scale").as_double();
+    marker.scale.x = scale;
+    marker.scale.y = scale;
+    marker.scale.z = scale;
+    marker.color.r = 0.1f;
+    marker.color.g = 0.65f;
+    marker.color.b = 1.0f;
+    marker.color.a = 0.95f;
+    tracking_marker_pub_->publish(marker);
+  }
+
+  // 用显式坐标发布蓝球（前视插值点），保持与跟踪目标一致
+  void publishTrackingPointMarker(const geometry_msgs::msg::Point & point)
+  {
+    visualization_msgs::msg::Marker marker;
+    marker.header.frame_id = get_parameter("map_frame").as_string();
+    marker.header.stamp = now();
+    marker.ns = "d1_tracking_point";
+    marker.id = 0;
+    marker.type = visualization_msgs::msg::Marker::SPHERE;
+    marker.action = visualization_msgs::msg::Marker::ADD;
+    marker.pose.position = point;
+    marker.pose.orientation.w = 1.0;
     const double scale = get_parameter("tracking_point_marker_scale").as_double();
     marker.scale.x = scale;
     marker.scale.y = scale;

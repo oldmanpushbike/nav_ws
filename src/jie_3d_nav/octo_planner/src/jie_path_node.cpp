@@ -456,6 +456,11 @@ private:
   {
     start_point_ = *msg;
     has_start_ = true;
+    // 规划进行中收到新起点：标记脏，等本轮结束后用最新起点+目标重算，
+    // 避免"用旧起点配新目标"产出过期路径。
+    if (planning_in_progress_) {
+      replan_pending_ = true;
+    }
     RCLCPP_INFO(
       get_logger(), "Start set to [%.3f, %.3f, %.3f]",
       msg->point.x, msg->point.y, msg->point.z);
@@ -465,6 +470,9 @@ private:
   {
     goal_point_ = *msg;
     has_goal_ = true;
+    if (planning_in_progress_) {
+      replan_pending_ = true;
+    }
     RCLCPP_INFO(
       get_logger(), "Goal set to [%.3f, %.3f, %.3f]",
       msg->point.x, msg->point.y, msg->point.z);
@@ -498,9 +506,16 @@ private:
       return;
     }
     planning_in_progress_ = true;
+    replan_pending_ = false;
     ++plan_seq_;
     const bool ok = planAndPublish();
     planning_in_progress_ = false;
+    if (replan_pending_) {
+      // 规划期间起点或目标已更新，立即用最新数据重算一次
+      replan_pending_ = false;
+      tryPlan();
+      return;
+    }
     if (!ok) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "A* planning failed.");
     } else {
@@ -1565,6 +1580,7 @@ private:
   bool has_goal_;
   bool has_goal_pose_{false};
   bool planning_in_progress_;
+  bool replan_pending_ = false;
   std::uint64_t plan_seq_;
   std::uint64_t last_success_seq_;
   geometry_msgs::msg::PointStamped start_point_;

@@ -52,3 +52,53 @@ async function cloudPoll(){try{const c=await api('/api/cloud');if(!c.stamp&&last
 
 
 let bodyMarker=null;function updateBodyMarker(){if(bodyMarker){scene.remove(bodyMarker);bodyMarker=null}const m=correction,pose=latestTelemetry&&latestTelemetry.pose;if(!m||!pose)return;const q4=pose.quaternion||[0,0,0,1];const pos=new THREE.Vector3(...(pose.position||[0,0,0]));pos.applyMatrix4(new THREE.Matrix4().set(m[0][0],m[0][1],m[0][2],m[0][3],m[1][0],m[1][1],m[1][2],m[1][3],m[2][0],m[2][1],m[2][2],m[2][3],0,0,0,1));if(!pos.isFinite())return;const g=new THREE.Group();const pole=new THREE.Line(new THREE.BufferGeometry().setFromPoints([pos.clone(),pos.clone().add(new THREE.Vector3(0,0,1.6))]),new THREE.LineBasicMaterial({color:0xffee00}));g.add(pole);const tip=new THREE.Mesh(new THREE.SphereGeometry(.12,16,16),new THREE.MeshBasicMaterial({color:0xffee00}));tip.position.set(pos.x,pos.y,pos.z+1.6);g.add(tip);const ring=new THREE.Mesh(new THREE.RingGeometry(.55,.75,48),new THREE.MeshBasicMaterial({color:0xffee00,side:THREE.DoubleSide}));ring.rotation.x=-Math.PI/2;ring.position.set(pos.x,pos.y,pos.z+.05);g.add(ring);const q=new THREE.Quaternion(q4[0],q4[1],q4[2],q4[3]);const dir=new THREE.Vector3(1,0,0).applyQuaternion(q);dir.z=0;if(dir.lengthSq()<1e-6)dir.set(1,0,0);dir.normalize();const arrow=new THREE.ArrowHelper(dir,new THREE.Vector3(pos.x,pos.y,pos.z+.08),1.1,0xffffff,.28,.16);g.add(arrow);bodyMarker=g;scene.add(g)}
+
+// ---- 全屏：把 3D 视口切到整屏，便于建图时观察 ----
+const fullscreenBtn = $('fullscreen');
+if (fullscreenBtn) {
+  const viewportEl = $('viewport');
+  const syncLabel = () => {
+    const on = document.fullscreenElement === viewportEl ||
+      document.fullscreenElement?.contains?.(viewportEl);
+    fullscreenBtn.textContent = on ? '退出全屏' : '全屏';
+  };
+  fullscreenBtn.onclick = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await viewportEl.requestFullscreen();
+      }
+    } catch (e) {
+      showError(new Error('浏览器拒绝全屏：' + e.message));
+    }
+    // 全屏后需要重新计算渲染尺寸
+    setTimeout(() => {
+      const w = viewportEl.clientWidth || window.innerWidth;
+      const h = viewportEl.clientHeight || window.innerHeight;
+      renderer.setSize(w, h);
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+    }, 120);
+    syncLabel();
+  };
+  document.addEventListener('fullscreenchange', syncLabel);
+  // iOS Safari 不支持 requestFullscreen，退化为铺满窗口
+  if (!viewportEl.requestFullscreen) {
+    fullscreenBtn.title = '此浏览器不支持标准全屏，将隐藏侧栏铺满窗口';
+    fullscreenBtn.onclick = () => {
+      const on = document.body.classList.toggle('viewport-max');
+      fullscreenBtn.textContent = on ? '退出全屏' : '全屏';
+      setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
+    };
+  }
+}
+
+// ---- 导航网页链接：按当前访问的主机名生成，手机端不会跳到 localhost ----
+const navLink = $('open-nav-link');
+if (navLink) {
+  const host = window.location.hostname || '127.0.0.1';
+  const proto = window.location.protocol === 'https:' ? 'https' : 'http';
+  navLink.href = `${proto}://${host}:8081/`;
+  navLink.textContent = `打开导航网页 (${host}:8081) ↗`;
+}
