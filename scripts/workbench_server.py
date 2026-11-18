@@ -253,7 +253,8 @@ class Workbench:
                 try:
                     self.spawn('navigation', ['ros2', 'launch', str(WS/'scripts/workbench_navigation.launch.py'),
                         f'package_path:={package}', f"radius:={manifest['robot_radius']}", 'launch_web:=true', 'web_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1'),
-                        'rosbridge_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1')])
+                        'rosbridge_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1'),
+                        'controller_mode:=' + ('scan' if data.get('controller_mode') == 'scan' else 'd1')])
                     deadline = time.monotonic() + 30
                     while True:
                         if self.processes['navigation'].poll() is not None:

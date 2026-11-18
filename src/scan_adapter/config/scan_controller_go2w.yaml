@@ -1,0 +1,16 @@
+# Go2-W 控制器参数（SCAN closed_loop_controller）
+#
+# 与上游差异：
+#   - 速度按 Go2-W 轮腿保守设置
+#   - time_forward 保持 0.8s（SCAN 的时间前视）
+closed_loop_controller:
+  ros__parameters:
+    use_sim_time: false
+    time_forward: 0.8              # 时间前视（秒）
+    heading_error_threshold: 0.6   # 朝向差超过此值先原地转
+    kp_pos: 0.8
+    kp_yaw: 1.5
+    max_vx: 0.35                   # 保守：0.35 m/s
+    max_vy: 0.10                   # 轮腿侧移很生硬，压到很低
+    max_vyaw: 0.6
+    finish_dist: 0.15

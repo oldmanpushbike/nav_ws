@@ -1,9 +1,9 @@
 """Original jie planner/controller with a workbench-selected paired package."""
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
+from launch.conditions import IfCondition, UnlessCondition
 import sys
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
@@ -25,6 +25,10 @@ def generate_launch_description():
         DeclareLaunchArgument('web_port', default_value='8081'),
         DeclareLaunchArgument('web_bind', default_value='127.0.0.1'),
         DeclareLaunchArgument('rosbridge_bind', default_value='127.0.0.1'),
+        # 控制器选择：d1（内置纯追踪）或 scan（SCAN 实时避障）
+        # 两者都发布 /cmd_vel，不能同时启动。
+        DeclareLaunchArgument('controller_mode', default_value='d1'),
+        DeclareLaunchArgument('scan_cloud_topic', default_value='/cloud_registered_body'),
         # Diagnostic: disable heuristic preblocking to check whether narrow
         # corridors are rejected by the automatic mask rather than by the map.
         ExecuteProcess(cmd=[sys.executable,
@@ -58,5 +62,39 @@ def generate_launch_description():
             max_iterations=500000, snap_search_radius_cells=4)], output='screen'),
         Node(package='jie_octomap', executable='map_package_manager', parameters=[dict(
             autoload_package_path=package_path)], output='screen'),
-        Node(package='octo_planner', executable='d1_controller', parameters=[controller], output='screen'),
+        Node(package='octo_planner', executable='d1_controller', parameters=[controller],
+             output='screen',
+             condition=IfCondition(PythonExpression([
+                 "'", LaunchConfiguration('controller_mode'), "' == 'd1'"]))),
+        # SCAN 适配层：TF→Odometry + 路径中继
+        Node(package='scan_adapter', executable='tf_to_odometry_node',
+             name='tf_to_odometry', output='screen',
+             parameters=[dict(map_frame='map', body_frame='body', sensor_frame='livox_frame',
+                              body_pose_topic='/body_pose', sensor_pose_topic='/sensor_pose')],
+             condition=IfCondition(PythonExpression([
+                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
+        Node(package='scan_adapter', executable='path_relay_node',
+             name='path_relay', output='screen',
+             parameters=[dict(input_path='/planned_path', output_path='/initial_path',
+                              republish_period=1.0)],
+             condition=IfCondition(PythonExpression([
+                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
+        # SCAN 规划器 + 控制器
+        Node(package='scan_planner', executable='scan_planner_node',
+             name='scan_planner_node', output='screen',
+             parameters=[str(Path(get_package_share_directory('scan_adapter'))
+                            /'config/scan_planner_go2w.yaml'), dict(fsm_navi_mode=3)],
+             remappings=[('body_pose', '/body_pose'), ('sensor_pose', '/sensor_pose'),
+                         ('cloud', LaunchConfiguration('scan_cloud_topic')),
+                         ('initial_path', '/initial_path')],
+             condition=IfCondition(PythonExpression([
+                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
+        Node(package='scan_planner', executable='closed_loop_controller',
+             name='closed_loop_controller', output='screen',
+             parameters=[str(Path(get_package_share_directory('scan_adapter'))
+                            /'config/scan_controller_go2w.yaml')],
+             remappings=[('body_pose', '/body_pose'), ('planning/bspline', '/planning/bspline'),
+                         ('cmd_vel', '/cmd_vel')],
+             condition=IfCondition(PythonExpression([
+                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
     ])

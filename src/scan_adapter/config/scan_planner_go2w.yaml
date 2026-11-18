@@ -1,0 +1,72 @@
+# Go2-W 专用参数覆盖（基于 SCAN-Planner 默认值调整）
+#
+# 与上游 planner.yaml 的差异说明：
+#   - 点云来自 /cloud_registered_body，已经是 body 系 → cloud_is_world=false
+#   - 地图坐标系使用 map（与现有 TF 一致）
+#   - 速度为保守值，实机先低速验证
+scan_planner_node:
+  ros__parameters:
+    use_sim_time: false
+
+    # 模式 3 = 参考路径跟踪 + 局部避障
+    fsm.navi_mode: 3
+    fsm.thresh_replan: 1.0
+    fsm.thresh_no_replan: 0.1
+    fsm.planning_horizon: 3.5
+    fsm.emergency_time: 1.0
+    fsm.fail_safe: true
+    fsm.max_replan_fail_count: 1000
+    fsm.is_real_world: true
+
+    # 滑动地图（机器人中心）
+    grid_map.resolution: 0.05
+    grid_map.sliding_map_size_x: 10.0
+    grid_map.sliding_map_size_y: 10.0
+    grid_map.sliding_map_size_z: 5.0
+    grid_map.local_update_range_x: 5.0
+    grid_map.local_update_range_y: 5.0
+    grid_map.local_update_range_z: 2.5
+    grid_map.map_sliding_en: true
+    grid_map.map_sliding_thresh: 0.2
+
+    # 碰撞模型：Go2-W 双圆柱
+    grid_map.double_cylinder_radius: 0.25
+    grid_map.double_cylinder_offset: 0.18
+    grid_map.body_height: 0.4
+    grid_map.obstacles_inflation_z_up: 0.1
+    grid_map.obstacles_inflation_z_down: 0.4
+
+    # 坐标系：与现有 TF 链一致
+    grid_map.frame_id: map
+    grid_map.sliding_map_frame_id: sliding_map
+    grid_map.ground_height: 0.0
+    grid_map.sensor_type: lidar
+    grid_map.cloud_is_world: false       # /cloud_registered_body 是 body 系
+    grid_map.need_extrinsic: true        # 需要雷达到机体的外参
+
+    # 概率占据融合
+    grid_map.p_hit: 0.85
+    grid_map.p_miss: 0.30
+    grid_map.p_min: 0.12
+    grid_map.p_max: 0.98
+    grid_map.p_occ: 0.80
+    grid_map.max_ray_length: 5.0
+    grid_map.vis_height: 0.3
+    grid_map.show_occ_time: false
+
+    # 轨迹优化
+    manager.max_vel: 0.35
+    manager.max_acc: 0.5
+    manager.max_jerk: 4.0
+    manager.control_points_distance: 0.2
+    manager.feasibility_tolerance: 0.5
+    manager.planning_horizon: 3.5
+
+    optimization.lambda_smooth: 1.0
+    optimization.lambda_collision: 1.0
+    optimization.lambda_feasibility: 0.1
+    optimization.lambda_fitness: 1.0
+    optimization.dist0: 0.2
+    optimization.max_vel: 0.35
+    optimization.max_acc: 0.5
+    optimization.order: 3

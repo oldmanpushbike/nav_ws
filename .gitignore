@@ -33,3 +33,7 @@ venv/
 *.key
 id_rsa
 id_ed25519
+
+# Third-party SCAN-Planner checkout (539 MB incl. build/install).
+# Re-clone separately; see docs/project/12-scan-integration.md
+/SCAN-Planner/
