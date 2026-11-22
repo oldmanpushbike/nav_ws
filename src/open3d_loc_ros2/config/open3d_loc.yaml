@@ -1,0 +1,42 @@
+/**:
+  ros__parameters:
+    # 离线点云地图（.pcd 或 .ply）。建议使用已找平的 localization.pcd。
+    map_path: ""
+
+    # 输入话题
+    odometry_topic: "/Odometry"            # FAST-LIO: base_link -> camera_init
+    scan_topic: "/cloud_registered"        # FAST-LIO 去畸变点云（camera_init 系）
+
+    # 输出坐标系
+    map_frame: "map"
+    odom_frame: "camera_init"              # 与现有 TF 链一致
+
+    # 配准参数
+    voxel_size: 0.3                        # 多尺度 ICP 的基础体素
+    max_points_source: 50000
+    max_points_target: 200000
+    loc_period: 1.0                        # 定位周期（秒）
+    stale_timeout: 3.0                     # 点云/里程计超过多少秒未更新则跳过 ICP
+
+    # 接受门限：初始化期更宽松，稳定后收紧
+    threshold_fitness_init: 0.6
+    threshold_fitness: 0.8
+
+    # 单次修正上限，防止一帧跳变
+    max_correction_translation: 0.6        # 米
+    max_correction_angle_deg: 12.0         # 度
+
+    # 初始位姿（map->camera_init）。全 0 表示从原点附近开始；
+    # 机器人启动时若不在原点，请填写实际值与朝向（度）。
+    init_x: 0.0
+    init_y: 0.0
+    init_z: 0.0
+    init_roll: 0.0
+    init_pitch: 0.0
+    init_yaw: 0.0
+
+    # 一维卡尔曼平滑（每个轴独立）：[过程噪声, 观测噪声]
+    kf:
+      x: [0.001, 0.002]
+      y: [0.001, 0.005]
+      z: [0.00001, 0.04]

@@ -359,8 +359,27 @@ class Workbench:
                 try:
                     self.spawn('livox', ['ros2', 'launch', 'livox_ros_driver2', 'msg_MID360s_launch.py'])
                     self.spawn('fastlio', ['ros2', 'run', 'fast_lio', 'fastlio_mapping', '--ros-args', '--params-file', str(temp)])
-                    self.spawn('localization', ['python3', str(WS / 'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/global_localization.py'),
-                                               '--ros-args', '-p', f'pcd_map_path:={source}', '-p', 'automatic_initialization:=false'])
+                    # 定位后端可选：
+                    #   open3d（默认）= C++ Open3D 多尺度 ICP，2 Hz，带卡尔曼平滑
+                    #   python        = 原 FAST_LIO_LOCALIZATION2 脚本
+                    backend = str(data.get('localization_backend') or 'open3d').lower()
+                    if backend not in ('open3d', 'python'):
+                        raise ValueError('localization_backend 只支持 open3d 或 python')
+                    if backend == 'open3d':
+                        self.spawn('localization', ['ros2', 'run', 'open3d_loc', 'open3d_loc_node',
+                            '--ros-args',
+                            '-p', f'map_path:={source}',
+                            '-p', 'odometry_topic:=/Odometry',
+                            '-p', 'scan_topic:=/cloud_registered',
+                            '-p', 'map_frame:=map',
+                            '-p', 'odom_frame:=camera_init',
+                            '-p', 'loc_period:=1.0',
+                            '-p', 'voxel_size:=0.3',
+                            '-p', 'threshold_fitness_init:=0.6',
+                            '-p', 'threshold_fitness:=0.8'])
+                    else:
+                        self.spawn('localization', ['python3', str(WS / 'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/global_localization.py'),
+                                                   '--ros-args', '-p', f'pcd_map_path:={source}', '-p', 'automatic_initialization:=false'])
                     self.spawn('fusion', ['python3', str(WS/'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/transform_fusion.py')])
                 except Exception:
                     for name in ('fusion', 'localization', 'fastlio', 'livox'):
