@@ -20,6 +20,7 @@
 | [10-issues-log.md](10-issues-log.md) | 问题与解决过程记录 | 遇到类似问题时 |
 | [11-roadmap.md](11-roadmap.md) | 已完成、进行中、计划中 | 规划下一步 |
 | [12-scan-integration.md](12-scan-integration.md) | SCAN 接入实施记录与测试结果 | 部署/调试 SCAN |
+| [13-open3d-localization.md](13-open3d-localization.md) | Open3D C++ 定位引擎与重建步骤 | 部署/重建定位 |
 
 ---
 
@@ -34,7 +35,7 @@
 | 项 | 状态 |
 |---|---|
 | 建图 | ✅ 可用（有漂移风险） |
-| 定位 | ⚠️ 单层可用，楼梯必飘 |
+| 定位 | ⚠️ Open3D C++ 多尺度 ICP（单层可用，楼梯必飘） |
 | 全局规划 | ✅ 高度图模型 |
 | 路径跟踪 | ✅ 纯追踪 + 蓝球插值 |
 | 实时避障 | 🟡 **SCAN 链路已通，待实机** |

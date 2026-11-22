@@ -10,10 +10,16 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wno-error -Wno-deprecated-declarations)
 endif()
 
-# Open3D is not packaged for this distro; use the locally built static install.
-set(Open3D_DIR "$ENV{HOME}/.local/lib/cmake/Open3D" CACHE PATH "Open3D cmake dir")
-if(NOT EXISTS "${Open3D_DIR}")
-  set(Open3D_DIR "/tmp/open3d-prefix/lib/cmake/Open3D" CACHE PATH "Open3D cmake dir" FORCE)
+# Open3D is not packaged for this distro. A static headless build lives in
+# third_party/open3d (git-ignored); see docs/project/13-open3d-localization.md
+# for how to rebuild it. Override Open3D_DIR to point elsewhere.
+set(_default_o3d "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/open3d/lib/cmake/Open3D")
+get_filename_component(_default_o3d "${_default_o3d}" ABSOLUTE)
+set(Open3D_DIR "${_default_o3d}" CACHE PATH "Open3D cmake dir")
+if(NOT EXISTS "${Open3D_DIR}/Open3DConfig.cmake")
+  message(FATAL_ERROR
+    "Open3D C++ not found at ${Open3D_DIR}.\n"
+    "Rebuild it or pass -DOpen3D_DIR=<path>; see docs/project/13-open3d-localization.md")
 endif()
 
 find_package(ament_cmake REQUIRED)

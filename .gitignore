@@ -37,3 +37,7 @@ id_ed25519
 # Third-party SCAN-Planner checkout (539 MB incl. build/install).
 # Re-clone separately; see docs/project/12-scan-integration.md
 /SCAN-Planner/
+
+# Locally built Open3D C++ static install (~300 MB).
+# Rebuild with: see docs/project/13-open3d-localization.md
+/third_party/open3d/

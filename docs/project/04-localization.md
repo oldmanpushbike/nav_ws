@@ -1,5 +1,8 @@
 # 04 · 定位
 
+> **当前默认后端已切换为 Open3D C++ 多尺度 ICP（见 [13-open3d-localization.md](13-open3d-localization.md)）。**
+> 本文记录原 Python 实现（`FAST_LIO_LOCALIZATION2`）的逻辑，工作台仍可回退使用。
+
 ## 定位链路
 
 ```
