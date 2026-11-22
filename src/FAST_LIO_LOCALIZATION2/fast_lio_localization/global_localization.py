@@ -46,6 +46,7 @@ class FastLIOLocalization(Node):
         self.tracking_degraded = False
         self.last_good_localization = 0.0
         self.consecutive_rejects = 0
+        self.lost_warned = False
         self.last_fitness = 0.0
         self.last_localization_stamp = 0.0
         self.scan_received_at = 0.0
@@ -61,6 +62,8 @@ class FastLIOLocalization(Node):
                 ("max_correction_translation", 0.5),
                 ("max_correction_angle_deg", 10.0),
                 ("recover_timeout", 10.0),
+                ("scan_stale_timeout", 1.0),
+                ("sensor_timeout", 5.0),
                 ("reject_tolerance", 3),
                 ("map_voxel_size", 0.4),
                 ("scan_voxel_size", 0.1),
@@ -167,13 +170,24 @@ class FastLIOLocalization(Node):
         return global_map_in_FOV
 
     def global_localization(self, pose_estimation):
-        if (time.monotonic() - self.scan_received_at > 2.0 or
-                time.monotonic() - self.odom_received_at > 2.0):
-            # 传感器中断：保持 initialized，仅标记降级，传感器恢复后继续尝试
+        now_mono = time.monotonic()
+        scan_age = now_mono - self.scan_received_at
+        odom_age = now_mono - self.odom_received_at
+        scan_stale = self.get_parameter('scan_stale_timeout').value
+        hard_timeout = self.get_parameter('sensor_timeout').value
+
+        # 点云停滞：FAST-LIO 跳帧时 /cloud_registered 不再更新，此时继续用陈旧的
+        # scan 做 ICP 会得到错误的 0.000 匹配，进而误判为"定位失效"。
+        # 这里直接跳过本轮 ICP，保留上次有效位姿，也不累加拒绝计数。
+        if scan_age > scan_stale or odom_age > scan_stale:
             self.tracking_degraded = True
+            if scan_age > hard_timeout or odom_age > hard_timeout:
+                reason = '雷达点云或里程计已中断（保持定位状态，等待恢复）'
+            else:
+                reason = f'点云/里程计停滞 {max(scan_age, odom_age):.1f}s（跳过本轮 ICP，保持上次位姿）'
             self.pub_status.publish(String(data=json.dumps(dict(
-                accepted=False, fitness=0, stamp=time.time(), degraded=True,
-                reason='雷达点云或里程计已中断（保持定位状态，等待恢复）'))))
+                accepted=False, fitness=0, stamp=time.time(), degraded=True, stale=True,
+                reason=reason))))
             return
         scan_tobe_mapped = copy.copy(self.cur_scan)
         global_map_in_FOV = self.crop_global_map_in_FOV(pose_estimation)
@@ -210,18 +224,23 @@ class FastLIOLocalization(Node):
             self.publish_odom(transformation)
             self.consecutive_rejects = 0
             self.last_good_localization = now
+            self.lost_warned = False
             if self.tracking_degraded:
                 self.tracking_degraded = False
                 self.get_logger().info("Localization recovered.")
         else:
             self.consecutive_rejects += 1
+            was_degraded = self.tracking_degraded
             self.tracking_degraded = True
             self.get_logger().warn(
                 f"Localization rejected: fitness={fitness:.3f} < threshold={threshold:.3f} "
                 f"(rejects={self.consecutive_rejects})")
-            # 只有持续失败超过 recover_timeout 才真正放弃，避免一次抖动就报废。
+            # 只有持续失败超过 recover_timeout 才真正放弃。日志只在首次进入
+            # "已失效"状态时打印，避免每秒刷屏。
             recover_timeout = self.get_parameter('recover_timeout').value
-            if now - self.last_good_localization > recover_timeout:
+            lost = now - self.last_good_localization > recover_timeout
+            if lost and not self.lost_warned:
+                self.lost_warned = True
                 if self.get_parameter('automatic_initialization').value:
                     self.initialized = False
                     self.auto_candidate = None
@@ -231,6 +250,10 @@ class FastLIOLocalization(Node):
                 else:
                     self.get_logger().warn(
                         f"Localization lost for {recover_timeout:.0f}s; waiting for recovery.")
+            elif not lost and was_degraded:
+                self.get_logger().info(
+                    f"Localization degraded (rejects={self.consecutive_rejects}); "
+                    f"still within {recover_timeout:.0f}s recovery window.")
 
 
     def voxel_down_sample(self, pcd, voxel_size):

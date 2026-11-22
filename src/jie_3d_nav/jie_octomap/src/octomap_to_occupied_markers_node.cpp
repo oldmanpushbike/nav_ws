@@ -1,3 +1,4 @@
+#include <chrono>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -29,6 +30,17 @@ public:
       octomap_topic, rclcpp::QoS(1).transient_local().reliable(),
       std::bind(&OctomapToOccupiedMarkersNode::onOctomap, this, std::placeholders::_1));
 
+    // 网页端 roslib 版本较老，不支持 QoS 参数，只能以 VOLATILE 订阅。
+    // TRANSIENT_LOCAL 的发布者与 VOLATILE 订阅者可通信，但 latched 消息只在
+    // 订阅瞬间送达一次，容易错过。这里低频重发，保证网页每次打开都能拿到占据层。
+    republish_timer_ = create_wall_timer(
+      std::chrono::milliseconds(2000),
+      [this]() {
+        if (last_octomap_) {
+          onOctomap(last_octomap_);
+        }
+      });
+
     RCLCPP_INFO(
       get_logger(), "octomap_to_occupied_markers started. octomap_topic=%s marker_topic=%s",
       octomap_topic.c_str(), marker_topic.c_str());
@@ -37,6 +49,7 @@ public:
 private:
   void onOctomap(const octomap_msgs::msg::Octomap::SharedPtr msg)
   {
+    last_octomap_ = msg;
     std::unique_ptr<octomap::AbstractOcTree> tree_ptr(octomap_msgs::msgToMap(*msg));
     if (!tree_ptr) {
       RCLCPP_ERROR(get_logger(), "Failed to decode octomap message.");
@@ -85,6 +98,8 @@ private:
 
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr octomap_sub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr marker_pub_;
+  rclcpp::TimerBase::SharedPtr republish_timer_;
+  octomap_msgs::msg::Octomap::SharedPtr last_octomap_;
 };
 
 int main(int argc, char ** argv)

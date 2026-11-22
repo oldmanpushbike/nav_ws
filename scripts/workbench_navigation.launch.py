@@ -3,12 +3,68 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.conditions import IfCondition, UnlessCondition
 import sys
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import LaunchConfiguration, PythonExpression, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
 from pathlib import Path
 import yaml
+
+
+def _scan_nodes(context):
+    """仅当 controller_mode==scan 时构造 SCAN 节点。
+
+    launch_ros.actions.Node 在构造时就会解析 package 名，即使 condition 为假。
+    SCAN 装在 SCAN-Planner/install 下，d1 模式下工作台并未 source 该前缀，
+    因此必须延迟到 OpaqueFunction 里创建。
+    """
+    mode = LaunchConfiguration('controller_mode').perform(context)
+    if mode != 'scan':
+        return []
+
+    scan_adapter_share = get_package_share_directory('scan_adapter')
+    try:
+        get_package_share_directory('scan_planner')
+    except Exception as exc:                          # noqa: BLE001
+        raise RuntimeError(
+            '\n'
+            '=============================================================\n'
+            'controller_mode:=scan 需要 SCAN-Planner 环境。\n'
+            '请按以下顺序 source 后再启动：\n'
+            '  source /opt/ros/jazzy/setup.bash\n'
+            '  source install/setup.bash\n'
+            '  source SCAN-Planner/install/setup.bash\n'
+            '详细步骤见 docs/project/12-scan-integration.md \n'
+            '-------------------------------------------------------------\n'
+            '若只想用内置控制器，改用 controller_mode:=d1\n'
+            '============================================================='
+        ) from exc
+
+    cloud_topic = LaunchConfiguration('scan_cloud_topic').perform(context)
+    return [
+        Node(package='scan_adapter', executable='tf_to_odometry_node',
+             name='tf_to_odometry', output='screen',
+             parameters=[dict(map_frame='map', body_frame='body',
+                              sensor_frame='livox_frame',
+                              body_pose_topic='/body_pose',
+                              sensor_pose_topic='/sensor_pose')]),
+        Node(package='scan_adapter', executable='path_relay_node',
+             name='path_relay', output='screen',
+             parameters=[dict(input_path='/planned_path',
+                              output_path='/initial_path',
+                              republish_period=1.0)]),
+        Node(package='scan_planner', executable='scan_planner_node',
+             name='scan_planner_node', output='screen',
+             parameters=[str(Path(scan_adapter_share)/'config/scan_planner_go2w.yaml')],
+             remappings=[('body_pose', '/body_pose'), ('sensor_pose', '/sensor_pose'),
+                         ('cloud', cloud_topic), ('initial_path', '/initial_path')]),
+        Node(package='scan_planner', executable='closed_loop_controller',
+             name='closed_loop_controller', output='screen',
+             parameters=[str(Path(scan_adapter_share)/'config/scan_controller_go2w.yaml')],
+             remappings=[('body_pose', '/body_pose'),
+                         ('planning/bspline', '/planning/bspline'),
+                         ('cmd_vel', '/cmd_vel')]),
+    ]
 
 
 def generate_launch_description():
@@ -25,6 +81,10 @@ def generate_launch_description():
         DeclareLaunchArgument('web_port', default_value='8081'),
         DeclareLaunchArgument('web_bind', default_value='127.0.0.1'),
         DeclareLaunchArgument('rosbridge_bind', default_value='127.0.0.1'),
+        # 控制器：d1（内置纯追踪，默认）或 scan（SCAN 实时避障）
+        # scan 需要额外 source SCAN-Planner/install，见文档 12-scan-integration.md
+        DeclareLaunchArgument('controller_mode', default_value='d1'),
+        DeclareLaunchArgument('scan_cloud_topic', default_value='/cloud_registered_body'),
         # 控制器选择：d1（内置纯追踪）或 scan（SCAN 实时避障）
         # 两者都发布 /cmd_vel，不能同时启动。
         DeclareLaunchArgument('controller_mode', default_value='d1'),
@@ -66,35 +126,6 @@ def generate_launch_description():
              output='screen',
              condition=IfCondition(PythonExpression([
                  "'", LaunchConfiguration('controller_mode'), "' == 'd1'"]))),
-        # SCAN 适配层：TF→Odometry + 路径中继
-        Node(package='scan_adapter', executable='tf_to_odometry_node',
-             name='tf_to_odometry', output='screen',
-             parameters=[dict(map_frame='map', body_frame='body', sensor_frame='livox_frame',
-                              body_pose_topic='/body_pose', sensor_pose_topic='/sensor_pose')],
-             condition=IfCondition(PythonExpression([
-                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
-        Node(package='scan_adapter', executable='path_relay_node',
-             name='path_relay', output='screen',
-             parameters=[dict(input_path='/planned_path', output_path='/initial_path',
-                              republish_period=1.0)],
-             condition=IfCondition(PythonExpression([
-                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
-        # SCAN 规划器 + 控制器
-        Node(package='scan_planner', executable='scan_planner_node',
-             name='scan_planner_node', output='screen',
-             parameters=[str(Path(get_package_share_directory('scan_adapter'))
-                            /'config/scan_planner_go2w.yaml'), dict(fsm_navi_mode=3)],
-             remappings=[('body_pose', '/body_pose'), ('sensor_pose', '/sensor_pose'),
-                         ('cloud', LaunchConfiguration('scan_cloud_topic')),
-                         ('initial_path', '/initial_path')],
-             condition=IfCondition(PythonExpression([
-                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
-        Node(package='scan_planner', executable='closed_loop_controller',
-             name='closed_loop_controller', output='screen',
-             parameters=[str(Path(get_package_share_directory('scan_adapter'))
-                            /'config/scan_controller_go2w.yaml')],
-             remappings=[('body_pose', '/body_pose'), ('planning/bspline', '/planning/bspline'),
-                         ('cmd_vel', '/cmd_vel')],
-             condition=IfCondition(PythonExpression([
-                 "'", LaunchConfiguration('controller_mode'), "' == 'scan'"]))),
+        # SCAN 节点延迟构造：避免 d1 模式下解析 scan_planner 包名
+        OpaqueFunction(function=_scan_nodes),
     ])

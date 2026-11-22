@@ -8,6 +8,23 @@ elif ! command -v ros2 >/dev/null; then
   exit 1
 fi
 source "$WS/install/setup.bash"
+
+# 可选：加载 SCAN-Planner 环境（实时避障）。
+# SCAN 编译在 SCAN-Planner/install，与主工作区是两套 prefix，必须单独 source。
+# 默认不加载：只有选了 scan 控制器才需要，避免污染普通建图/定位环境。
+# 启用方式：GO2W_ENABLE_SCAN=1 bash scripts/start_workbench.sh
+if [ "${GO2W_ENABLE_SCAN:-0}" = "1" ]; then
+  SCAN_SETUP="$WS/SCAN-Planner/install/setup.bash"
+  if [ -f "$SCAN_SETUP" ]; then
+    # shellcheck disable=SC1090
+    source "$SCAN_SETUP"
+    echo "[workbench] 已加载 SCAN-Planner 环境: $SCAN_SETUP" >&2
+  else
+    echo "[workbench] ⚠ GO2W_ENABLE_SCAN=1 但未找到 $SCAN_SETUP" >&2
+    echo "[workbench]   请先编译：cd SCAN-Planner && colcon build（见 docs/project/12-scan-integration.md）" >&2
+  fi
+fi
+
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-30}"
 export LD_LIBRARY_PATH="$WS/third_party/unitree_sdk2/install/lib:${LD_LIBRARY_PATH:-}"
 # Bind the navigation web page and rosbridge so phones on the same LAN can reach them.

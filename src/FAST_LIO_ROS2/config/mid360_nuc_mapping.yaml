@@ -1,10 +1,11 @@
 /**:
     ros__parameters:
         feature_extract_enable: false
-        point_filter_num: 3
-        max_iteration: 3
-        filter_size_surf: 0.5
-        filter_size_map: 0.5
+        # 不跳点：每帧都用全部点，避免近墙时点数不足导致跳帧
+        point_filter_num: 1
+        max_iteration: 4
+        filter_size_surf: 0.25
+        filter_size_map: 0.25
         cube_side_length: 200.0
         runtime_pos_log_enable: false
         map_file_path: "./test.pcd"
@@ -19,7 +20,8 @@
         preprocess:
             lidar_type: 1                # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR, 4 for any other pointcloud input
             scan_line:  4
-            blind: 0.5
+            # 允许更近的点参与（0.5 会在窄走廊靠墙时丢光有效点）
+            blind: 0.3
             timestamp_unit: 3
             scan_rate: 10
 
@@ -30,7 +32,7 @@
             b_gyr_cov: 0.0001
             fov_degree:    360.0
             det_range:     50.0
-            extrinsic_est_en:  true      # true: enable the online estimation of IMU-LiDAR extrinsic
+            extrinsic_est_en:  false     # 在线估外参在退化场景会漂移，改为固定外参
             extrinsic_T: [ -0.011, -0.02329, 0.04412 ]
             extrinsic_R: [ 1., 0., 0.,
                             0., 1., 0.,

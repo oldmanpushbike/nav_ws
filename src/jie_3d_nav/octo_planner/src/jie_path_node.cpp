@@ -248,6 +248,22 @@ public:
         return result;
       });
 
+    // 定期重发三层 Marker。上游用 TRANSIENT_LOCAL 保证晚订阅者能收到，但
+    // 网页端 roslib 版本较老，不支持 QoS 参数，只能以 VOLATILE 订阅，导致
+    // 不匹配收不到消息。这里额外以低频重发兜底，两种订阅方式都能拿到数据。
+    layer_republish_timer_ = create_wall_timer(
+      std::chrono::milliseconds(2000),
+      [this]() {
+        if (!octree_) {
+          return;
+        }
+        publishPreblockedCellsMarker();
+        publishCellSetMarker(
+          traversable_cells_, traversable_marker_pub_, "traversable_cells",
+          0.20F, 0.95F, 0.55F, 0.55F);
+        publishRiskCostCloud();
+      });
+
     rebuild_timer_ = create_wall_timer(
       std::chrono::milliseconds(200),
       [this]() {
@@ -1592,6 +1608,7 @@ private:
   std::unordered_map<int64_t, int> height_map_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
   rclcpp::TimerBase::SharedPtr rebuild_timer_;
+  rclcpp::TimerBase::SharedPtr layer_republish_timer_;
   bool pending_rebuild_ = false;
   std::unordered_set<GridIndex, GridIndexHash> external_preblocked_cells_;
   std::unordered_map<GridIndex, double, GridIndexHash> preblocked_costmap_;
