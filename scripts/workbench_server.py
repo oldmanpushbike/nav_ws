@@ -14,6 +14,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+from process_manager import (  # local module
+    ManagedProcess, ProcessError, ProcessManager, pids_listening_on, wait_port_free,
+)
+
 WS = Path(__file__).resolve().parents[1]
 MAPS = WS / 'maps'
 WEB = WS / 'web/workbench'
@@ -29,6 +33,8 @@ class Workbench:
         self.cloud = {'points': [], 'frame': '', 'stamp': 0, 'count': 0}
         self.logs = MAPS / '.workbench/logs'
         self.logs.mkdir(parents=True, exist_ok=True)
+        # Owns the child processes; guarantees the whole group dies on stop.
+        self.procs = ProcessManager(cwd=WS, log_dir=self.logs)
         self.started = 0
         self.telemetry = dict(trajectory=[], pose=None, odom_stamp=0, cloud_hz=0)
         self.preview_cache = None
@@ -47,27 +53,33 @@ class Workbench:
             self.mode = 'pending'
 
     def spawn(self, name, args):
-        log = (self.logs / (name + '.log')).open('w')
-        try:
-            p = subprocess.Popen(args, cwd=WS, stdout=log, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
-        finally:
-            log.close()
-        self.processes[name] = p
+        """Start a child in its own process group.
 
-    def stop(self, name):
-        p = self.processes.get(name)
-        if p is None:
-            return
-        if p.poll() is None:
-            os.killpg(p.pid, signal.SIGINT)
+        Delegates to ProcessManager so that stop() can guarantee the whole
+        group (ros2 launch spawns many nodes) is gone and its ports released.
+        """
+        proc = self.procs.spawn(name, args)
+        self.processes[name] = proc.proc
+        return proc
+
+    def stop(self, name, *, expect_ports=()):
+        """Stop a service and verify its ports were released."""
+        try:
+            report = self.procs.stop(name, expect_ports=expect_ports)
+        finally:
+            self.processes.pop(name, None)
+        return report
+
+    def safe_stop(self, *names):
+        """Stop services without raising; used on failure/rollback paths so the
+        original error is not masked by a secondary stop failure."""
+        problems = []
+        for name in names:
             try:
-                p.wait(timeout=90)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(f'{name} 未正常退出，请检查日志；未强杀以免丢失地图')
-        self.processes.pop(name, None)
-        if p.returncode not in (0, -signal.SIGINT):
-            raise RuntimeError(f'{name} 退出异常（{p.returncode}），请检查日志')
+                self.stop(name)
+            except Exception as exc:      # noqa: BLE001 - best effort cleanup
+                problems.append(f'{name}: {exc}')
+        return problems
 
     def relative_pcd(self, value):
         path = (MAPS / value).resolve()
@@ -89,6 +101,7 @@ class Workbench:
             return dict(mode=self.mode, pending=self.pending, error=self.error,
                         files=sorted(files), processes=processes, logs=logs,
                         services=self.service_health(),
+                        orphans=self.orphan_report(),
                         telemetry=self.telemetry, localization=self.localization,
                         selected_map=self.selected_map, result=self.result, navigation=self.navigation,
                         cloud={k: v for k, v in self.cloud.items() if k != 'points'})
@@ -115,7 +128,28 @@ class Workbench:
                 except OSError:
                     continue
             health[label] = state
+            if state == 'closed':
+                # Port free: nothing untracked is holding it.
+                continue
+            holders = pids_listening_on(port)
+            tracked = {p.proc.pid for p in (self.procs.get(n) for n in self.procs.names()) if p}
+            # The workbench's own HTTP server holds 8090; never report it.
+            tracked.add(os.getpid())
+            orphans = [h for h in holders if h not in tracked]
+            if orphans:
+                health[label + '_orphans'] = orphans
         return health
+
+    def orphan_report(self):
+        """Untracked processes that look like ours (left over from crashes)."""
+        return self.procs.adopt_orphans([
+            'no_cache_http_server', 'rosbridge_websocket', 'jie_path_node',
+            'd1_controller', 'scan_planner_node', 'closed_loop_controller',
+            'tf_to_odometry_node', 'path_relay_node', 'map_package_manager',
+            'octomap_to_occupied_markers', 'live_ros_driver',
+            'fastlio_mapping', 'global_localization', 'transform_fusion',
+            'go2w_cmd_bridge', 'open3d_loc_node', 'workbench_navigation',
+        ])
 
     def action(self, action, data):
         with self.lock:
@@ -244,12 +278,28 @@ class Workbench:
                 except PackageNotFoundError:
                     raise ValueError('缺少网页通信依赖，请安装：sudo apt install ros-' +
                                      os.environ.get('ROS_DISTRO', 'jazzy') + '-rosbridge-server')
+                # Ports may still be held by a previous stack that was stopped
+                # but not fully reaped. Wait briefly before failing, and report
+                # which PID holds the port so the user can clean it up.
+                bind_host = os.environ.get('GO2W_WEB_BIND', '127.0.0.1')
+                busy = []
                 for port in (8081, 9090):
                     with socket.socket() as probe:
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                         try:
-                            probe.bind((os.environ.get('GO2W_WEB_BIND', '127.0.0.1'), port))
+                            probe.bind((bind_host, port))
                         except OSError:
-                            raise ValueError(f'端口 {port} 已被占用，请先关闭已有网页/rosbridge，避免重复导航栈')
+                            if not wait_port_free(port, timeout=6.0, host=bind_host):
+                                holders = pids_listening_on(port)
+                                busy.append((port, holders))
+                if busy:
+                    detail = '；'.join(
+                        f'端口 {p} 被 pid {h} 占用' if h else f'端口 {p} 被占用'
+                        for p, h in busy)
+                    raise ValueError(
+                        detail + '。请先停止旧导航：工作台「停止所有服务」，'
+                        '或 kill -9 ' + ' '.join(
+                            str(pid) for _, hs in busy for pid in hs))
                 try:
                     self.spawn('navigation', ['ros2', 'launch', str(WS/'scripts/workbench_navigation.launch.py'),
                         f'package_path:={package}', f"radius:={manifest['robot_radius']}", 'launch_web:=true', 'web_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1'),
@@ -273,8 +323,7 @@ class Workbench:
                         '-p', 'cmd_timeout:=0.5', '-p', 'send_stopmove_on_disable:=true',
                         '-p', 'max_vx:=0.7', '-p', 'max_vy:=0.5', '-p', 'max_vyaw:=0.9'])
                 except Exception:
-                    self.stop('cmd_bridge')
-                    self.stop('navigation')
+                    self.safe_stop('cmd_bridge', 'navigation')
                     raise
                 self.navigation = dict(started=True, path=[], goal=None, stamp=0)
             elif action == 'nav_goal':
@@ -382,8 +431,7 @@ class Workbench:
                                                    '--ros-args', '-p', f'pcd_map_path:={source}', '-p', 'automatic_initialization:=false'])
                     self.spawn('fusion', ['python3', str(WS/'src/FAST_LIO_LOCALIZATION2/fast_lio_localization/transform_fusion.py')])
                 except Exception:
-                    for name in ('fusion', 'localization', 'fastlio', 'livox'):
-                        self.stop(name)
+                    self.safe_stop('fusion', 'localization', 'fastlio', 'livox')
                     raise
                 self.mode = 'localizing'
             elif action == 'initialpose':
@@ -860,17 +908,38 @@ def main():
               '注意无认证，仅限可信网络）', flush=True)
     server.state = state
     print(f'工作台: http://127.0.0.1:{args.port}', flush=True)
+
+    # SIGTERM/SIGINT must go through the same shutdown path. Without this,
+    # a `kill` (or systemd stop) terminates Python immediately, the listening
+    # socket is left in the kernel until the process is fully reaped, and the
+    # next start fails with "Address already in use".
+    stop_event = threading.Event()
+
+    def _request_shutdown(signum, _frame):
+        print(f'[workbench] 收到信号 {signum}，正在关闭...', flush=True)
+        stop_event.set()
+        # shutdown() must not be called from the serve_forever thread.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _request_shutdown)
+    signal.signal(signal.SIGINT, _request_shutdown)
+
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        print('[workbench] 停止子服务...', flush=True)
         for name in list(state.processes):
             try:
                 state.stop(name)
             except Exception as exc:
-                print(exc, flush=True)
+                print(f'[workbench] 停止 {name} 失败: {exc}', flush=True)
+        server.server_close()
+        # Give the kernel a moment to release the listening socket.
+        wait_port_free(args.port, timeout=5.0,
+                       host='0.0.0.0' if args.bind == '0.0.0.0' else args.bind)
+        print('[workbench] 已退出', flush=True)
 
 
 if __name__ == '__main__':
