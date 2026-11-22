@@ -71,7 +71,10 @@ def _setup(context):
             parameters=[{
                 "input_path": reference_path,
                 "output_path": "/initial_path",
-                "republish_period": 1.0,
+                # Burst only: continuous republishing makes SCAN replan every
+                # second, resetting the controller's execution timer.
+                "repeat_count": 5,
+                "repeat_period_ms": 400,
             }],
         ),
         # 3) SCAN planner: reference-path tracking + local obstacle avoidance

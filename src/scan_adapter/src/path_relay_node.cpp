@@ -1,19 +1,24 @@
 // Copyright 2026
-// Path relay with latching for SCAN-Planner.
+// Path relay for SCAN-Planner with bounded retransmission.
 //
-// SCAN-Planner subscribes to `initial_path` with a VOLATILE QoS. If the global
-// planner publishes a path before SCAN's subscription is matched (common during
-// startup, when TF/odom are still settling), the message is lost and the FSM
-// stays in INIT forever.
+// Why this exists
+// ---------------
+// SCAN subscribes to `initial_path` with a default (VOLATILE) QoS. If the global
+// planner publishes a path while SCAN's subscription is still being matched,
+// the message is lost and the FSM stays in INIT forever.
 //
-// This node remembers the latest path and republishes it periodically until a
-// new path arrives, so late subscribers always receive the current plan.
+// A naive fix is to republish forever, but that is harmful: **every message on
+// `initial_path` triggers a new global trajectory plan inside SCAN**, which
+// resets the controller's execution timer. Observed symptom: trajectory
+// duration oscillating between 1.8 s and 83.8 s on the same route, and the
+// robot spinning in place.
+//
+// The compromise implemented here: republish the *new* path a few times over a
+// short window (default 5 times / 400 ms), enough to cover DDS discovery, then
+// stop. A path that has already been delivered is never re-sent.
 //
 // Input : <input_path>   (default /planned_path)
 // Output: <output_path>  (default /initial_path)
-//
-// Only republishes when the incoming path actually changes (or when a new
-// subscriber appears), so it does not spam the planner.
 
 #include <chrono>
 #include <memory>
@@ -33,70 +38,80 @@ public:
   {
     input_ = declare_parameter<std::string>("input_path", "/planned_path");
     output_ = declare_parameter<std::string>("output_path", "/initial_path");
-    republish_period_ = declare_parameter<double>("republish_period", 1.0);
-    require_changed_ = declare_parameter<bool>("republish_only_on_change", false);
+    repeat_count_ = declare_parameter<int>("repeat_count", 5);
+    repeat_period_ms_ = declare_parameter<int>("repeat_period_ms", 400);
 
-    // SCAN subscribes with a default (VOLATILE) profile. A TRANSIENT_LOCAL
-    // publisher is only partially compatible with it, so use the same profile
-    // and rely on the periodic republish below to cover late subscribers.
     auto out_qos = rclcpp::QoS(10).reliable();
     pub_ = create_publisher<nav_msgs::msg::Path>(output_, out_qos);
     sub_ = create_subscription<nav_msgs::msg::Path>(
       input_, 10,
-      [this](const nav_msgs::msg::Path::SharedPtr msg) { onPath(msg); });
+      [this](const nav_msgs::msg::Path::SharedPtr msg) {onPath(msg);});
 
-    const auto period = std::chrono::duration<double>(
-      std::max(0.1, republish_period_));
+    // Timer only runs while a burst is in progress.
     timer_ = create_wall_timer(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(period),
-      [this]() { onTimer(); });
+      std::chrono::milliseconds(std::max(50, repeat_period_ms_)),
+      [this]() {onTimer();});
+    timer_->cancel();
 
     RCLCPP_INFO(
-      get_logger(), "Path relay: %s -> %s (republish %.2fs, only_on_change=%s)",
-      input_.c_str(), output_.c_str(), republish_period_,
-      require_changed_ ? "true" : "false");
+      get_logger(),
+      "Path relay: %s -> %s (repeat %d times @ %d ms, then stop)",
+      input_.c_str(), output_.c_str(), repeat_count_, repeat_period_ms_);
   }
 
 private:
   void onPath(const nav_msgs::msg::Path::SharedPtr msg)
   {
-    if (!msg || msg->poses.empty()) {
-      // An empty path usually means "navigation stopped". Forward it once so
-      // SCAN can clear its own state instead of chasing a stale trajectory.
-      if (!empty_forwarded_) {
-        pub_->publish(*msg);
-        empty_forwarded_ = true;
-        last_count_ = 0;
-        RCLCPP_INFO(get_logger(), "Forwarded empty path (navigation stopped)");
-      }
+    if (!msg) {
       return;
     }
-    empty_forwarded_ = false;
+
+    if (msg->poses.empty()) {
+      // An empty path means "navigation stopped". Forward once so SCAN can
+      // clear its own state, but do not burst.
+      pub_->publish(*msg);
+      leftover_ = 0;
+      has_path_ = false;
+      timer_->cancel();
+      RCLCPP_INFO(get_logger(), "Forwarded empty path (navigation stopped)");
+      return;
+    }
+
     latest_ = *msg;
     has_path_ = true;
-    last_count_ = msg->poses.size();
+    // First copy goes out immediately, the rest via the timer.
     pub_->publish(latest_);
-    RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 2000,
-      "Relayed path with %zu poses", msg->poses.size());
+    leftover_ = std::max(0, repeat_count_ - 1);
+    if (leftover_ > 0) {
+      timer_->reset();
+    } else {
+      timer_->cancel();
+    }
+    RCLCPP_INFO(
+      get_logger(), "Relayed path with %zu poses (repeat %d more)",
+      msg->poses.size(), leftover_);
   }
 
   void onTimer()
   {
-    if (!has_path_) {
+    if (!has_path_ || leftover_ <= 0) {
+      timer_->cancel();
       return;
     }
-    // Republish so a late-starting planner still picks up the current plan.
     pub_->publish(latest_);
+    --leftover_;
+    if (leftover_ <= 0) {
+      timer_->cancel();
+      RCLCPP_INFO(get_logger(), "Path relay burst finished");
+    }
   }
 
   std::string input_;
   std::string output_;
-  double republish_period_;
-  bool require_changed_;
+  int repeat_count_ {5};
+  int repeat_period_ms_ {400};
+  int leftover_ {0};
   bool has_path_ {false};
-  bool empty_forwarded_ {false};
-  std::size_t last_count_ {0};
   nav_msgs::msg::Path latest_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr sub_;

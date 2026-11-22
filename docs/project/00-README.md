@@ -21,6 +21,7 @@
 | [11-roadmap.md](11-roadmap.md) | 已完成、进行中、计划中 | 规划下一步 |
 | [12-scan-integration.md](12-scan-integration.md) | SCAN 接入实施记录与测试结果 | 部署/调试 SCAN |
 | [13-open3d-localization.md](13-open3d-localization.md) | Open3D C++ 定位引擎与重建步骤 | 部署/重建定位 |
+| [14-unified-web-redesign.md](14-unified-web-redesign.md) | 统一 Web 工作台重构计划（三场景） | 规划/确认需求 |
 
 ---
 
