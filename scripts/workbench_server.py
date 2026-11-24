@@ -40,6 +40,7 @@ class Workbench:
         self.preview_cache = None
         self.initial_pose_request = None
         self.localization = dict(accepted=False, stamp=0, fitness=0)
+        self.controller = dict()
         self.navigation = dict(started=False, path=[], goal=None, stamp=0)
         self.ros_commands = []
         self.manual_deadline = 0.0
@@ -103,6 +104,7 @@ class Workbench:
                         services=self.service_health(),
                         orphans=self.orphan_report(),
                         telemetry=self.telemetry, localization=self.localization,
+                        controller=self.controller,
                         selected_map=self.selected_map, result=self.result, navigation=self.navigation,
                         cloud={k: v for k, v in self.cloud.items() if k != 'points'})
 
@@ -304,7 +306,10 @@ class Workbench:
                     self.spawn('navigation', ['ros2', 'launch', str(WS/'scripts/workbench_navigation.launch.py'),
                         f'package_path:={package}', f"radius:={manifest['robot_radius']}", 'launch_web:=true', 'web_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1'),
                         'rosbridge_bind:='+os.environ.get('GO2W_WEB_BIND', '127.0.0.1'),
-                        'controller_mode:=' + ('scan' if data.get('controller_mode') == 'scan' else 'd1')])
+                        'controller_mode:=' + (
+                            data.get('controller_mode')
+                            if data.get('controller_mode') in ('unified', 'unified_scan', 'd1', 'scan')
+                            else 'unified')])
                     deadline = time.monotonic() + 30
                     while True:
                         if self.processes['navigation'].poll() is not None:
@@ -652,6 +657,15 @@ def ros_cloud(state):
         except (ValueError, TypeError):
             pass
     node.create_subscription(String, '/workbench/localization_status', localization_status, 10)
+
+    def controller_status(msg):
+        # Unified controller reports why it is (not) moving; surfaced in the UI.
+        try:
+            with state.lock:
+                state.controller = json.loads(msg.data)
+        except (ValueError, AttributeError):
+            pass
+    node.create_subscription(String, '/controller/status', controller_status, 10)
     node.create_timer(0.1, initial_pose)
 
     def receive(msg):

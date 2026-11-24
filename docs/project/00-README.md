@@ -22,6 +22,7 @@
 | [12-scan-integration.md](12-scan-integration.md) | SCAN 接入实施记录与测试结果 | 部署/调试 SCAN |
 | [13-open3d-localization.md](13-open3d-localization.md) | Open3D C++ 定位引擎与重建步骤 | 部署/重建定位 |
 | [14-unified-web-redesign.md](14-unified-web-redesign.md) | 统一 Web 工作台重构计划（三场景） | 规划/确认需求 |
+| [15-unified-controller.md](15-unified-controller.md) | 统一轨迹控制器（三场景共用） | 调试控制/换控制器 |
 
 ---
 

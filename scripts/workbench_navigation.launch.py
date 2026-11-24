@@ -19,7 +19,7 @@ def _scan_nodes(context):
     因此必须延迟到 OpaqueFunction 里创建。
     """
     mode = LaunchConfiguration('controller_mode').perform(context)
-    if mode != 'scan':
+    if mode not in ('scan', 'unified_scan'):
         return []
 
     scan_adapter_share = get_package_share_directory('scan_adapter')
@@ -58,12 +58,33 @@ def _scan_nodes(context):
              parameters=[str(Path(scan_adapter_share)/'config/scan_planner_go2w.yaml')],
              remappings=[('body_pose', '/body_pose'), ('sensor_pose', '/sensor_pose'),
                          ('cloud', cloud_topic), ('initial_path', '/initial_path')]),
-        Node(package='scan_planner', executable='closed_loop_controller',
-             name='closed_loop_controller', output='screen',
-             parameters=[str(Path(scan_adapter_share)/'config/scan_controller_go2w.yaml')],
-             remappings=[('body_pose', '/body_pose'),
-                         ('planning/bspline', '/planning/bspline'),
-                         ('cmd_vel', '/cmd_vel')]),
+    ]
+
+
+def _unified_nodes(context):
+    """统一控制器 + 轨迹适配器。
+
+    adapter 的 source 由 controller_mode 决定：
+      unified      -> path    （全局 A* 折线）
+      unified_scan -> bspline （SCAN 局部规划）
+      其它模式     -> 不启动
+    """
+    mode = LaunchConfiguration('controller_mode').perform(context)
+    if mode not in ('unified', 'unified_scan'):
+        return []
+
+    source = 'bspline' if mode == 'unified_scan' else 'path'
+    share = get_package_share_directory('go2w_nav_controller')
+    cruise = LaunchConfiguration('cruise_speed').perform(context)
+
+    return [
+        Node(package='go2w_nav_controller', executable='trajectory_adapter_node',
+             name='trajectory_adapter', output='screen',
+             parameters=[str(Path(share)/'config/adapter.yaml'),
+                         dict(source=source, cruise_speed=float(cruise))]),
+        Node(package='go2w_nav_controller', executable='trajectory_controller_node',
+             name='trajectory_controller', output='screen',
+             parameters=[str(Path(share)/'config/controller.yaml')]),
     ]
 
 
@@ -81,14 +102,14 @@ def generate_launch_description():
         DeclareLaunchArgument('web_port', default_value='8081'),
         DeclareLaunchArgument('web_bind', default_value='127.0.0.1'),
         DeclareLaunchArgument('rosbridge_bind', default_value='127.0.0.1'),
-        # 控制器：d1（内置纯追踪，默认）或 scan（SCAN 实时避障）
-        # scan 需要额外 source SCAN-Planner/install，见文档 12-scan-integration.md
-        DeclareLaunchArgument('controller_mode', default_value='d1'),
+        # 控制器模式：
+        #   unified（默认）= go2w_nav_controller，三种场景共用一套跟踪逻辑
+        #   d1             = 旧的 octo_planner/d1_controller（回退用）
+        #   scan           = 旧的 SCAN closed_loop_controller（回退用，
+        #                    需额外 source SCAN-Planner/install）
+        DeclareLaunchArgument('controller_mode', default_value='unified'),
         DeclareLaunchArgument('scan_cloud_topic', default_value='/cloud_registered_body'),
-        # 控制器选择：d1（内置纯追踪）或 scan（SCAN 实时避障）
-        # 两者都发布 /cmd_vel，不能同时启动。
-        DeclareLaunchArgument('controller_mode', default_value='d1'),
-        DeclareLaunchArgument('scan_cloud_topic', default_value='/cloud_registered_body'),
+        DeclareLaunchArgument('cruise_speed', default_value='0.35'),
         # Diagnostic: disable heuristic preblocking to check whether narrow
         # corridors are rejected by the automatic mask rather than by the map.
         ExecuteProcess(cmd=[sys.executable,
@@ -126,6 +147,8 @@ def generate_launch_description():
              output='screen',
              condition=IfCondition(PythonExpression([
                  "'", LaunchConfiguration('controller_mode'), "' == 'd1'"]))),
-        # SCAN 节点延迟构造：避免 d1 模式下解析 scan_planner 包名
+        # SCAN 规划节点（仅 scan / unified+bspline 模式需要）
         OpaqueFunction(function=_scan_nodes),
+        # 统一控制器（默认）：接管 /cmd_vel
+        OpaqueFunction(function=_unified_nodes),
     ])
