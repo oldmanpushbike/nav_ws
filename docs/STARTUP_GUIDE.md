@@ -30,9 +30,7 @@ ping -c 2 192.168.1.182
 ```bash
 cd ~/go2w_nav_ws
 source install/setup.bash
-export ROS_DOMAIN_ID=30
-
-ros2 launch livox_ros_driver2 msg_MID360s_launch.py
+export ROS_DOMAIN_ID=3
 ```
 
 ### 终端 2：启动 FAST-LIO 建图

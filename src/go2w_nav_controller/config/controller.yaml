@@ -1,0 +1,34 @@
+/**:
+  ros__parameters:
+    map_frame: "map"
+    base_frame: "base_link"
+    control_rate: 20.0
+
+    # 时间前视：期望朝向 = 指向"time_forward 秒后"的轨迹点
+    time_forward: 0.8
+
+    # 朝向误差超过该值先原地转（rad，0.8 ≈ 46°）
+    heading_error_threshold: 0.8
+
+    kp_pos: 0.8
+    kp_yaw: 1.5
+
+    # 限速（Go2-W 保守值，实机再调）
+    max_vx: 0.35
+    max_vy: 0.10
+    max_vyaw: 0.6
+
+    finish_dist: 0.15
+    goal_yaw_tolerance: 0.15
+
+    # 指令平滑：零速指令绕过，保证停车时延
+    smooth_cmd_vel: true
+    max_lin_accel: 0.6
+    max_ang_accel: 1.5
+    cmd_filter_alpha: 0.35
+
+    # 安全门控
+    manual_timeout: 0.5          # /web_cmd_vel 超时后交还自主控制
+    require_localization: true   # 需要 /navigation/localization_valid
+    require_bridge_enabled: true # 需要 /go2w_cmd_enabled
+    trajectory_timeout: 3.0      # 轨迹超时未更新则停车

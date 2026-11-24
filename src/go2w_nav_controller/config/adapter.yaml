@@ -1,0 +1,16 @@
+/**:
+  ros__parameters:
+    # 轨迹来源：path（全局 A* 折线）或 bspline（SCAN 局部规划器）
+    source: "path"
+    path_topic: "/planned_path"
+    bspline_topic: "/planning/bspline"
+    output_topic: "/local_trajectory"
+
+    # 折线参数化用的巡航速度（B 样条模式下仅作参考）
+    cruise_speed: 0.35
+
+    # 丢弃间距过近的点，避免 A* 栅格步进造成的抖动
+    min_spacing: 0.05
+
+    # B 样条采样间隔（秒）
+    bspline_sample_dt: 0.1
