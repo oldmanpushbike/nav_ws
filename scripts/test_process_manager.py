@@ -142,6 +142,26 @@ class ManagerApi(unittest.TestCase):
         self.mgr.stop_all(order=['a', 'b'])
         self.assertEqual(self.mgr.status(), {})
 
+    def test_children_of_managed_service_are_not_orphans(self):
+        """A service that spawns its own child must not look like an orphan.
+
+        `ros2 run` wrappers fork the real node, so the node's pgid equals the
+        wrapper's pid. Regression: the old check compared pids only and
+        reported every real node as a leftover.
+        """
+        # Parent prints the child pid then sleeps, mirroring `ros2 run`.
+        script = (
+            'import subprocess, sys, time\n'
+            'c = subprocess.Popen([sys.executable, "-c",\n'
+            '    "import time;time.sleep(30)  # zz_child_marker_1234"])\n'
+            'print("child", c.pid, flush=True)\n'
+            'time.sleep(30)\n'
+        )
+        self.mgr.spawn('wrapper', [sys.executable, '-c', script])
+        time.sleep(1.0)
+        found = self.mgr.adopt_orphans(['zz_child_marker_1234'])
+        self.assertEqual(found, [], f'child wrongly reported as orphan: {found}')
+
     def test_adopt_orphans_finds_marker(self):
         marker = 'zz_orphan_marker_98765'
         orphan = subprocess.Popen(

@@ -60,6 +60,15 @@ def wait_port_free(port: int, timeout: float, host: str = '0.0.0.0') -> bool:
     return port_is_free(port, host)
 
 
+def _pgid_of(pid: int) -> int:
+    """Process group id of `pid`, or -1 when unavailable."""
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().split(')')[-1].split()
+        return int(fields[2])       # after comm: state ppid pgrp ...
+    except (OSError, IndexError, ValueError):
+        return -1
+
+
 def pids_listening_on(port: int) -> list[int]:
     """Best-effort list of PIDs listening on `port` (uses `ss`)."""
     try:
@@ -270,6 +279,11 @@ class ProcessManager:
         itself (its cmdline contains 'workbench').
         """
         found: list[str] = []
+        # A tracked child runs in its own session, so *everything* it spawns
+        # shares its process group id. Compare by pgid: otherwise the real
+        # nodes ("fastlio_mapping", "open3d_loc_node", ...) look like orphans
+        # even though they are children of a process we started ourselves.
+        tracked_pgids = {p.pgid for p in self._procs.values()}
         tracked = {p.proc.pid for p in self._procs.values()}
         self_pid = os.getpid()
         # Walk up the parent chain so neither the workbench nor its launcher
@@ -300,5 +314,7 @@ class ProcessManager:
                 value = int(pid)
                 if value in ancestors or value in tracked:
                     continue
+                if _pgid_of(value) in tracked_pgids:
+                    continue      # child of a service we started
                 found.append(f'{pattern}:{pid}')
         return found
