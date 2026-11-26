@@ -273,7 +273,13 @@ private:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!has_odom_ || !has_scan_ || !scan_ || scan_->IsEmpty()) {
-        publishStatus(false, 0.0, 0.0, "等待新鲜点云和里程计");
+        // Name the missing input so a QoS / topic mismatch is obvious from the
+        // log instead of showing a generic "waiting" message forever.
+        std::string missing;
+        if (!has_odom_) {missing += "odometry ";}
+        if (!has_scan_) {missing += "scan ";}
+        else if (!scan_ || scan_->IsEmpty()) {missing += "scan-empty ";}
+        publishStatus(false, 0.0, 0.0, "等待新鲜点云和里程计（缺: " + missing + "）");
         return;
       }
       // A stale scan (FAST-LIO skipped frames) must not be matched: the result
@@ -325,8 +331,14 @@ private:
 
     // Multi-scale ICP, coarse -> fine. Scales mirror the reference
     // implementation {1, 4, 6}: the largest scale is applied first internally.
-    const Eigen::Matrix4d icp =
-      registrationMultiScaleIcp(source, target, voxel_size_, 1, {1.0, 4.0, 6.0});
+    //
+    // The scan is in the odom frame while the map crop is in the map frame, so
+    // the transform that already aligns them is T_map_odom. Passing it as the
+    // initial guess is what makes this work; the reference Python version does
+    // the same (initial=pose_estimation). Without it ICP starts from identity
+    // and only converges by accident when the two frames nearly coincide.
+    const Eigen::Matrix4d icp = registrationMultiScaleIcp(
+      source, target, voxel_size_, 1, {1.0, 4.0, 6.0}, T_map_odom);
     const Eigen::Matrix4d refined = icp * T_map_odom;
 
     // Score against the dense crop so the number is comparable across scales.
@@ -340,11 +352,15 @@ private:
 
     last_icp_finished_ = now();
     const double threshold = initialized_ ? threshold_regular_ : threshold_init_;
-    const bool ok =
-      std::isfinite(refined.sum()) &&
-      fitness > threshold &&
-      trans_jump <= max_correction_translation_ &&
-      angle_jump <= max_correction_angle_deg_;
+    // A value <= 0 disables that clamp, matching the reference Python node which
+    // only checked fitness. Useful while the initial guess is still rough: ICP
+    // is often able to walk several metres to the right spot, and a tight clamp
+    // rejects exactly the cases that would have converged.
+    const bool trans_ok =
+      max_correction_translation_ <= 0.0 || trans_jump <= max_correction_translation_;
+    const bool angle_ok =
+      max_correction_angle_deg_ <= 0.0 || angle_jump <= max_correction_angle_deg_;
+    const bool ok = std::isfinite(refined.sum()) && fitness > threshold && trans_ok && angle_ok;
 
     if (ok) {
       // Smooth the translation with a 1-D Kalman filter per axis.
@@ -369,12 +385,25 @@ private:
         get_logger(), "ICP ok: fitness=%.3f rmse=%.3f jump=%.2fm/%.1fdeg",
         fitness, rmse, trans_jump, angle_jump);
     } else {
-      publishStatus(false, fitness, rmse,
-        "匹配质量或位姿修正量不合格（fitness=" + std::to_string(fitness).substr(0, 5) +
-        " rmse=" + std::to_string(rmse).substr(0, 5) + "）");
+      // Say exactly which gate failed: fitness, translation jump or angle jump.
+      std::string why = "被拒：";
+      if (fitness <= threshold) {
+        why += "fitness " + std::to_string(fitness).substr(0, 5) +
+          " <= " + std::to_string(threshold).substr(0, 4);
+      } else if (!trans_ok) {
+        why += "修正平移 " + std::to_string(trans_jump).substr(0, 4) + "m > " +
+          std::to_string(max_correction_translation_).substr(0, 4) + "m（初值偏离较大？）";
+      } else if (!angle_ok) {
+        why += "修正旋转 " + std::to_string(angle_jump).substr(0, 4) + "deg > " +
+          std::to_string(max_correction_angle_deg_).substr(0, 4) + "deg（朝向初值偏差？）";
+      } else {
+        why += "位姿非有限值";
+      }
+      why += " (rmse=" + std::to_string(rmse).substr(0, 5) + ")";
+      publishStatus(false, fitness, rmse, why);
       RCLCPP_WARN(
-        get_logger(), "ICP rejected: fitness=%.3f rmse=%.3f jump=%.2fm/%.1fdeg",
-        fitness, rmse, trans_jump, angle_jump);
+        get_logger(), "%s fitness=%.3f rmse=%.3f jump=%.2fm/%.1fdeg",
+        why.c_str(), fitness, rmse, trans_jump, angle_jump);
     }
   }
 

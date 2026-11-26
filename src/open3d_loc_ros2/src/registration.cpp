@@ -72,7 +72,8 @@ Eigen::Matrix4d registrationMultiScaleIcp(
   const PointCloudPtr & target,
   double voxel_size,
   int icp_method,
-  const std::vector<double> & scales)
+  const std::vector<double> & scales,
+  const Eigen::Matrix4d & initial)
 {
   if (scales.empty()) {
     return Eigen::Matrix4d::Identity();
@@ -104,8 +105,10 @@ Eigen::Matrix4d registrationMultiScaleIcp(
       open3d::geometry::KDTreeSearchParamHybrid(p.voxel_size * 2, 30));
   }
 
-  // Run from the largest scale (most tolerant) down to the finest.
-  Eigen::Matrix4d matrix_icp = Eigen::Matrix4d::Identity();
+  // Run from the largest scale (most tolerant) down to the finest, starting
+  // from the caller's guess. Using identity here made registration fail
+  // whenever the scan frame and the map frame did not already coincide.
+  Eigen::Matrix4d matrix_icp = initial;
   for (int i = static_cast<int>(pairs.size()) - 1; i >= 0; --i) {
     const auto & p = pairs[static_cast<std::size_t>(i)];
     if (p.src->IsEmpty() || p.tgt->IsEmpty()) {

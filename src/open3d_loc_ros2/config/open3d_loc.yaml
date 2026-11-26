@@ -22,9 +22,12 @@
     threshold_fitness_init: 0.6
     threshold_fitness: 0.8
 
-    # 单次修正上限，防止一帧跳变
-    max_correction_translation: 0.6        # 米
-    max_correction_angle_deg: 12.0         # 度
+    # 单次修正上限：ICP 结果与初值的最大允许偏差（防止一帧跳变）
+    # 初值填得离实际位置较远时会被拒，可适当放宽；稳定后再收紧。
+    # 0 或负数 = 不检查（与原 Python 版行为一致，只判 fitness）
+    # 初值还比较粗时建议留 0，让 ICP 自己走过去；稳定后再收紧。
+    max_correction_translation: 0.0        # 米，0=不检查
+    max_correction_angle_deg: 0.0          # 度，0=不检查
 
     # 初始位姿（map->camera_init）。全 0 表示从原点附近开始；
     # 机器人启动时若不在原点，请填写实际值与朝向（度）。

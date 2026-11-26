@@ -48,12 +48,16 @@ RegistrationResult registrationIcp(
 
 // Multi-scale ICP: runs ICP repeatedly, shrinking the correspondence distance
 // each pass. Coarse passes absorb large initial errors, fine passes refine.
+// Multi-scale ICP. `initial` is the pose that already brings `source` close to
+// `target`; the scan and the map live in different frames (odom vs map), so
+// starting from identity only works when the two happen to coincide.
 Eigen::Matrix4d registrationMultiScaleIcp(
   const PointCloudPtr & source,
   const PointCloudPtr & target,
   double voxel_size,
   int icp_method,
-  const std::vector<double> & scales);
+  const std::vector<double> & scales,
+  const Eigen::Matrix4d & initial = Eigen::Matrix4d::Identity());
 
 // Overlap (fitness) of two clouds under a given transform, measured at the
 // given voxel size. Used as the acceptance score.
