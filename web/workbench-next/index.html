@@ -1,358 +1,673 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Go2-W 工作台 · 界面原型</title>
-<link rel="stylesheet" href="style.css">
-</head>
-<body>
-
-<!-- ══════════════ 顶栏 ══════════════ -->
-<header class="topbar">
-  <div class="brand"><span class="logo">◈</span><span class="name">Go2-W</span></div>
-
-  <nav class="scenes" role="tablist">
-    <button class="scene is-active" role="tab" data-scene="map" aria-selected="true">
-      <span class="ico">◱</span> 建图
-    </button>
-    <button class="scene" role="tab" data-scene="nav" aria-selected="false">
-      <span class="ico">◈</span> 室内导航
-    </button>
-    <button class="scene" role="tab" data-scene="outdoor" aria-selected="false">
-      <span class="ico">◮</span> 室外导航 <span class="tag">未启用</span>
-    </button>
-  </nav>
-
-  <div class="topright">
-    <span class="pill ok"><i></i>已连接</span>
-    <button class="stop-btn">急停</button>
-  </div>
-</header>
-
-<main class="layout">
-  <aside class="side">
-
-    <!-- ══════════ 场景：建图 ══════════ -->
-    <div class="scene-panel is-active" data-panel="map">
-
-      <section class="card step is-done">
-        <div class="step-head">
-          <span class="num">1</span><h2>录制点云</h2>
-          <span class="badge done">已完成</span>
-        </div>
-        <p class="hint">项目：<b>2026-05-10_门厅</b></p>
-        <div class="btn-row"><button class="btn ghost">结束其它录制</button></div>
-      </section>
-
-      <section class="card step is-active">
-        <div class="step-head">
-          <span class="num">2</span><h2>选择项目</h2>
-        </div>
-        <div class="field">
-          <label class="flabel">地图项目</label>
-          <select class="input">
-            <option>2026-05-10_门厅 · 待预处理</option>
-            <option>2026-04-28_三层走廊 · 已找平</option>
-            <option>2026-04-20_实验室 · 已出包</option>
-            <option>（旧）bundle_20261113_161758 · 已出包</option>
-          </select>
-        </div>
-        <p class="hint">从任意阶段继续处理，进度记录在 project.json</p>
-      </section>
-
-      <section class="card step">
-        <div class="step-head"><span class="num">3</span><h2>预处理</h2></div>
-        <div class="field">
-          <label class="flabel">下采样尺寸（米）</label>
-          <input class="input" type="number" value="0.05" step="0.01">
-        </div>
-        <div class="btn-row"><button class="btn solid">统计滤波 + 下采样</button></div>
-        <p class="hint">输出到 02_prepared/，不覆盖原始数据</p>
-      </section>
-
-      <section class="card step">
-        <div class="step-head"><span class="num">4</span><h2>地面确认与找平</h2></div>
-        <div class="btn-row"><button class="btn solid">识别地面候选</button></div>
-        <div class="btn-row"><button class="btn primary">确认并找平</button></div>
-        <p class="hint">候选平面可能是桌面或天花板，必须目视确认</p>
-      </section>
-
-      <section class="card step">
-        <div class="step-head"><span class="num">5</span><h2>生成导航包</h2></div>
-        <div class="field">
-          <label class="flabel">分辨率（米）</label>
-          <input class="input" type="number" value="0.3" step="0.05">
-        </div>
-        <div class="btn-row"><button class="btn primary">生成配套地图包</button></div>
-        <p class="hint">输出到 04_bundle/，含定位图 + OctoMap + 规划层</p>
-      </section>
-
-    </div>
-
-    <!-- ══════════ 场景：室内导航 ══════════ -->
-    <div class="scene-panel" data-panel="nav">
-
-      <section class="card step is-done">
-        <div class="step-head">
-          <span class="num">1</span><h2>选择地图</h2><span class="badge done">已完成</span>
-        </div>
-        <div class="field">
-          <select class="input">
-            <option>2026-05-10_门厅</option>
-            <option>2026-04-28_三层走廊</option>
-          </select>
-        </div>
-      </section>
-
-      <section class="card step is-active">
-        <div class="step-head">
-          <span class="num">2</span><h2>定位</h2><span class="badge running">匹配中</span>
-        </div>
-        <div class="metric-row">
-          <div class="metric"><span class="label">匹配度</span><span class="value good">0.92</span></div>
-          <div class="metric"><span class="label">RMSE</span><span class="value">0.11 m</span></div>
-        </div>
-        <div class="field">
-          <label class="flabel">启动方式</label>
-          <select class="input">
-            <option>从固定点位启动 — 门厅</option>
-            <option>从固定点位启动 — 工位 A</option>
-            <option>在地图上选位姿</option>
-          </select>
-        </div>
-        <div class="btn-row"><button class="btn primary">用当前位姿更新点位</button></div>
-        <div class="btn-row"><button class="btn ghost">停止定位</button></div>
-      </section>
-
-      <section class="card step">
-        <div class="step-head"><span class="num">3</span><h2>选择目标</h2></div>
-        <div class="field">
-          <select class="input">
-            <option>导航到固定点 — 会议室</option>
-            <option>导航到固定点 — 门口</option>
-            <option>手动选点</option>
-          </select>
-        </div>
-      </section>
-
-      <section class="card step">
-        <div class="step-head"><span class="num">4</span><h2>规划与执行</h2></div>
-        <div class="field">
-          <label class="flabel">控制器</label>
-          <select class="input">
-            <option>统一控制器 · 全局路径</option>
-            <option>统一控制器 · SCAN 局部避障</option>
-          </select>
-        </div>
-        <div class="field">
-          <label class="flabel">速度上限 <b class="v">0.20</b> m/s</label>
-          <input type="range" class="range" min="0.1" max="0.6" value="0.2" step="0.05">
-        </div>
-        <div class="btn-row"><button class="btn solid">规划路径</button></div>
-        <div class="btn-row"><button class="btn danger wide">确认执行（机器人会运动）</button></div>
-        <p class="warn">执行前确认急停在手、场地开阔</p>
-      </section>
-
-    </div>
-
-    <!-- ══════════ 场景：室外 ══════════ -->
-    <div class="scene-panel" data-panel="outdoor">
-      <section class="card step disabled-card">
-        <div class="step-head"><span class="num">!</span><h2>暂未启用</h2></div>
-        <p class="hint">室外无图导航（GPS + 高德路径 + SCAN 局部避障）尚未实现，此处仅占位。</p>
-      </section>
-    </div>
-
-  </aside>
-
-  <!-- ══════════ 右侧舞台 ══════════ -->
-  <section class="stage">
-
-    <!-- 视图模式 + 图层栏 -->
-    <div class="layerbar">
-      <div class="seg" role="group" aria-label="视图模式">
-        <button class="seg-btn is-on" data-view="cloud">点云地图</button>
-        <button class="seg-btn" data-view="grid">栅格地图</button>
-        <button class="seg-btn" data-view="both">叠加</button>
-      </div>
-
-      <div class="layer-groups">
-        <div class="lg" data-for="cloud">
-          <span class="lg-title">点云</span>
-          <label class="tg"><input type="checkbox" checked><i class="sw scan"></i>实时扫描</label>
-          <label class="tg"><input type="checkbox" checked><i class="sw map"></i>静态地图</label>
-          <label class="tg"><input type="checkbox"><i class="sw traj"></i>轨迹</label>
-        </div>
-        <div class="lg" data-for="grid">
-          <span class="lg-title">栅格</span>
-          <label class="tg"><input type="checkbox" checked><i class="sw trav"></i>可通行</label>
-          <label class="tg"><input type="checkbox"><i class="sw pre"></i>预禁行</label>
-          <label class="tg"><input type="checkbox"><i class="sw risk"></i>风险</label>
-          <label class="tg"><input type="checkbox"><i class="sw occ"></i>占据</label>
-        </div>
-        <div class="lg">
-          <span class="lg-title">路径</span>
-          <label class="tg"><input type="checkbox" checked><i class="sw path"></i>全局路径</label>
-          <label class="tg"><input type="checkbox" checked><i class="sw ball"></i>前视点</label>
-        </div>
-      </div>
-
-      <div class="tb-right">
-        <button class="chip">俯视</button>
-        <button class="chip">重置</button>
-        <button class="chip">全屏</button>
-      </div>
-    </div>
-
-    <!-- 主视图 + PiP -->
-    <div class="viewport" id="viewport">
-
-      <!-- 模拟：点云地图 -->
-      <svg class="scene-svg" id="svg-cloud" viewBox="0 0 800 480" preserveAspectRatio="xMidYMid slice">
-        <defs>
-          <radialGradient id="glow" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="#e8f4f2" stop-opacity=".9"/>
-            <stop offset="100%" stop-color="#e8f4f2" stop-opacity="0"/>
-          </radialGradient>
-        </defs>
-        <rect width="800" height="480" fill="#eaf0f4"/>
-        <!-- 静态地图点云（灰） -->
-        <g fill="#9fb3c2" opacity=".55">
-          <animate attributeName="opacity" values=".55;.62;.55" dur="4s" repeatCount="indefinite"/>
-        </g>
-        <g id="static-cloud" fill="#9fb3c2" opacity=".5"></g>
-        <!-- 实时扫描（粉） -->
-        <g id="live-cloud" fill="#e86fb0" opacity=".65"></g>
-        <!-- 轨迹（黄） -->
-        <path d="M 180 380 L 260 340 L 340 300 L 430 280 L 520 250 L 600 210"
-              stroke="#e0b020" stroke-width="2.5" fill="none"
-              stroke-dasharray="6 4" opacity=".8"/>
-        <!-- 全局路径（青） -->
-        <path d="M 600 210 C 640 190 660 160 690 140"
-              stroke="#00a896" stroke-width="4" fill="none" stroke-linecap="round"/>
-        <!-- 前视点（蓝球） -->
-        <circle cx="648" cy="176" r="7" fill="#2b7cff" stroke="#fff" stroke-width="2">
-          <animate attributeName="r" values="7;9;7" dur="1.8s" repeatCount="indefinite"/>
-        </circle>
-        <!-- 机器人 -->
-        <g transform="translate(600,210)">
-          <circle r="13" fill="#1b2733" opacity=".18"/>
-          <circle r="10" fill="#1b2733"/>
-          <path d="M 0 -10 L 5 4 L 0 1 L -5 4 Z" fill="#fff"/>
-        </g>
-      </svg>
-
-      <!-- 模拟：栅格地图 -->
-      <svg class="scene-svg" id="svg-grid" viewBox="0 0 800 480" preserveAspectRatio="xMidYMid slice" style="display:none">
-        <rect width="800" height="480" fill="#f7fafb"/>
-        <g id="grid-cells"></g>
-        <path d="M 180 380 L 260 340 L 340 300 L 430 280 L 520 250 L 600 210"
-              stroke="#d9b02b" stroke-width="2" fill="none" stroke-dasharray="6 4" opacity=".7"/>
-        <path d="M 600 210 C 640 190 660 160 690 140"
-              stroke="#00a896" stroke-width="4" fill="none" stroke-linecap="round"/>
-        <circle cx="648" cy="176" r="7" fill="#2b7cff" stroke="#fff" stroke-width="2"/>
-        <g transform="translate(600,210)">
-          <circle r="10" fill="#1b2733"/>
-          <path d="M 0 -10 L 5 4 L 0 1 L -5 4 Z" fill="#fff"/>
-        </g>
-      </svg>
-
-      <!-- 图例 -->
-      <div class="legend">
-        <span><i class="sw scan"></i>扫描</span>
-        <span><i class="sw map"></i>地图</span>
-        <span><i class="sw trav"></i>可通行</span>
-        <span><i class="sw pre"></i>禁行</span>
-        <span><i class="sw path"></i>路径</span>
-      </div>
-
-      <!-- ── 局部规划器 PiP ── -->
-      <div class="pip" id="pip">
-        <div class="pip-head">
-          <span class="pip-title">局部规划器 · SCAN</span>
-          <div class="pip-actions">
-            <button class="pip-btn" id="pip-expand" title="放大">⤢</button>
-            <button class="pip-btn" id="pip-close" title="关闭">×</button>
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#f5f5f7" />
+    <meta name="description" content="Go2-W 简洁导航工作台交互演示" />
+    <title>Go2-W 工作台</title>
+    <link rel="stylesheet" href="style.css?v=3" />
+  </head>
+  <body>
+    <a class="skip" href="#main">跳到工作区</a
+    ><svg class="sprite" aria-hidden="true">
+      <defs>
+        <symbol id="map" viewBox="0 0 24 24">
+          <path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Zm6-2v16m6-14v16" />
+        </symbol>
+        <symbol id="route" viewBox="0 0 24 24">
+          <circle cx="6" cy="5" r="2" />
+          <circle cx="18" cy="19" r="2" />
+          <path d="M6 7v6a4 4 0 0 0 4 4h4a4 4 0 0 0 0-8h-2" />
+        </symbol>
+        <symbol id="grid" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1" />
+          <rect x="14" y="3" width="7" height="7" rx="1" />
+          <rect x="3" y="14" width="7" height="7" rx="1" />
+          <rect x="14" y="14" width="7" height="7" rx="1" />
+        </symbol>
+        <symbol id="layers" viewBox="0 0 24 24">
+          <path d="m3 7 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 17l9 5 9-5" />
+        </symbol>
+        <symbol id="cross" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="7" />
+          <path d="M12 2v5m0 10v5M2 12h5m10 0h5" />
+        </symbol>
+        <symbol id="chevron" viewBox="0 0 24 24">
+          <path d="m9 5 7 7-7 7" />
+        </symbol>
+        <symbol id="expand" viewBox="0 0 24 24">
+          <path d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6" />
+        </symbol>
+        <symbol id="play" viewBox="0 0 24 24">
+          <path d="m8 4 12 8-12 8V4Z" />
+        </symbol>
+        <symbol id="settings" viewBox="0 0 24 24">
+          <path d="M3 7h18M3 17h18" />
+          <circle cx="9" cy="7" r="3" />
+          <circle cx="16" cy="17" r="3" />
+        </symbol>
+        <symbol id="clock" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 6v6l4 2" />
+        </symbol>
+        <symbol id="info" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 11v6m0-10v1" />
+        </symbol>
+      </defs>
+    </svg>
+    <header class="app-header">
+      <a class="brand" href="#" aria-label="Go2-W 工作台"
+        >Go2-W<span>工作台</span></a
+      >
+      <nav class="segmented scenes" aria-label="工作模式">
+        <button data-scene="nav" class="selected" aria-pressed="true">
+          导航</button
+        ><button data-scene="map" aria-pressed="false">建图</button>
+      </nav>
+      <button class="stop-button" id="emergency"><i></i>停止运动</button>
+    </header>
+    <main id="main" class="workspace">
+      <aside class="sidebar" aria-label="操作面板">
+        <section class="scene-panel" data-panel="nav">
+          <div class="panel-heading">
+            <h1>去哪里？</h1>
+            <p>选个目的地，即可出发。</p>
+          </div>
+          <button class="map-picker grouped" id="map-picker">
+            <span class="row-icon"
+              ><svg class="icon" aria-hidden="true">
+                <use href="#map" /></svg></span
+            ><span class="row-content"
+              ><small>当前地图</small
+              ><strong id="current-map">一层门厅</strong></span
+            ><svg class="icon" aria-hidden="true"><use href="#chevron" /></svg>
+          </button>
+          <div class="ready-label">
+            <i class="status-dot"></i><span id="location-status">尚未定位</span>
+          </div>
+          <h2 class="section-heading">目的地</h2>
+          <div
+            class="grouped places"
+            id="places"
+            role="group"
+            aria-label="选择目的地"
+          >
+            <button
+              class="place selected"
+              data-goal="meeting"
+              aria-pressed="true"
+            >
+              <span class="destination-icon"
+                ><svg class="icon" aria-hidden="true">
+                  <use href="#grid" /></svg></span
+              ><span class="row-content"
+                ><strong>会议室</strong><small>一层西侧</small></span
+              ><span class="selection-check" aria-hidden="true">✓</span>
+            </button>
+            <button class="place" data-goal="desk" aria-pressed="false">
+              <span class="destination-icon"
+                ><svg class="icon" aria-hidden="true">
+                  <use href="#map" /></svg></span
+              ><span class="row-content"
+                ><strong>工位 A</strong><small>开放办公区</small></span
+              ><span class="selection-check" aria-hidden="true">✓</span>
+            </button>
+            <button class="place" data-goal="entrance" aria-pressed="false">
+              <span class="destination-icon"
+                ><svg class="icon" aria-hidden="true">
+                  <use href="#route" /></svg></span
+              ><span class="row-content"
+                ><strong>门厅入口</strong><small>返回起始点</small></span
+              ><span class="selection-check" aria-hidden="true">✓</span>
+            </button>
+            <button class="list-action" id="pick-goal">
+              <svg class="icon" aria-hidden="true"><use href="#cross" /></svg
+              >在地图上选点
+            </button>
+          </div>
+          <div class="navigation-action">
+            <div class="journey">
+              <strong id="trip-distance">尚未规划</strong
+              ><span id="trip-time"></span>
+            </div>
+            <div class="action-buttons">
+              <button class="primary" id="navigate">准备定位</button
+              ><button class="secondary end-button" id="end-navigation" hidden>
+                结束定位
+              </button>
+            </div>
+            <p class="demo-note">演示模式 · 未连接机器人</p>
+          </div>
+        </section>
+        <section class="scene-panel" data-panel="map" hidden>
+          <div class="panel-heading">
+            <h1>创建地图</h1>
+            <p>记录空间，留给下次出发。</p>
+          </div>
+          <div class="grouped mapping-summary">
+            <span class="row-icon"
+              ><svg class="icon" aria-hidden="true">
+                <use href="#map" /></svg></span
+            ><span class="row-content"
+              ><small>地图名称</small
+              ><strong id="mapping-name">本次建图</strong></span
+            >
+          </div>
+          <ol class="mapping-steps" aria-label="建图进度">
+            <li class="current"><span>1</span>录制</li>
+            <li><span>2</span>处理</li>
+            <li><span>3</span>完成</li>
+          </ol>
+          <div class="mapping-description">
+            <h2 id="mapping-title">先记录周围的空间</h2>
+            <p id="mapping-description">
+              开始后，遥控机器人缓慢经过需要建图的区域。
+            </p>
+          </div>
+          <div id="ground-choice" class="ground-choice" hidden>
+            <label for="ground-candidate">地面候选</label
+            ><select id="ground-candidate">
+              <option value="0">候选 1 · 近水平（演示）</option></select
+            ><label class="ground-confirm"
+              ><input
+                id="ground-confirm"
+                type="checkbox"
+              />已对照地图确认该平面是地面</label
+            >
+          </div>
+          <button class="primary" id="mapping-action">
+            <svg class="icon" aria-hidden="true"><use href="#map" /></svg
+            >开始建图</button
+          ><button class="secondary discard-map" id="discard-map" hidden>
+            放弃本次地图
+          </button>
+          <p class="demo-note">演示模式 · 不生成实际地图文件</p>
+        </section>
+        <button class="more-settings" id="settings-button">
+          <svg class="icon" aria-hidden="true"><use href="#settings" /></svg
+          >更多设置<svg class="icon" aria-hidden="true">
+            <use href="#chevron" />
+          </svg>
+        </button>
+      </aside>
+      <section class="map-stage" aria-label="地图视图">
+        <div
+          id="viewport"
+          class="viewport"
+          tabindex="0"
+          aria-label="地图，可拖动平移、滚轮缩放"
+        >
+          <svg
+            id="map-svg"
+            viewBox="0 0 1000 740"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            aria-label="门厅平面地图，包含会议室、工位与机器人路线"
+          >
+            <defs>
+              <pattern
+                id="canvas-grid"
+                width="32"
+                height="32"
+                patternUnits="userSpaceOnUse"
+              >
+                <path
+                  d="M32 0H0v32"
+                  fill="none"
+                  stroke="#dfe4df"
+                  stroke-width=".6"
+                />
+              </pattern>
+              <pattern
+                id="cell-pattern"
+                width="14"
+                height="14"
+                patternUnits="userSpaceOnUse"
+              >
+                <rect
+                  x="1"
+                  y="1"
+                  width="12"
+                  height="12"
+                  rx="1"
+                  fill="#88a08d"
+                  opacity=".22"
+                />
+              </pattern>
+            </defs>
+            <rect width="1000" height="740" fill="url(#canvas-grid)" />
+            <g id="map-transform">
+              <g id="building">
+                <path class="floor-shadow" d="M135 190H805V605H135Z" />
+                <path class="floor-fill" d="M135 180H795V595H135Z" />
+                <g class="room-fills">
+                  <path d="M140 185H365V365H140Z" />
+                  <path d="M385 185H605V365H385Z" />
+                  <path d="M625 185H790V365H625Z" />
+                  <path d="M140 425H365V590H140Z" />
+                  <path d="M385 425H605V590H385Z" />
+                  <path d="M625 425H790V590H625Z" />
+                </g>
+                <g id="grid-layer" hidden>
+                  <rect
+                    x="140"
+                    y="185"
+                    width="650"
+                    height="405"
+                    fill="url(#cell-pattern)"
+                  />
+                  <g id="risk-cells" />
+                </g>
+                <g class="furniture">
+                  <rect x="177" y="224" width="118" height="65" rx="7" />
+                  <path
+                    d="M193 215h25m25 0h25m-75 83h25m25 0h25M166 241v30m139-30v30"
+                  />
+                  <rect x="435" y="225" width="100" height="48" rx="4" />
+                  <rect x="435" y="300" width="100" height="26" rx="3" />
+                  <path d="M450 215h23m20 0h23m-66 69h23m20 0h23" />
+                  <rect x="676" y="225" width="72" height="65" rx="5" />
+                  <path d="M688 213h18m13 0h18M688 302h18m13 0h18" />
+                  <rect x="179" y="465" width="52" height="77" rx="4" />
+                  <rect x="272" y="465" width="52" height="77" rx="4" />
+                  <path d="M187 454h36m57 0h36" />
+                  <rect x="436" y="469" width="104" height="60" rx="4" />
+                  <path d="M445 458h25m29 0h25m-79 82h25m29 0h25" />
+                  <rect x="682" y="480" width="65" height="28" rx="6" />
+                </g>
+                <g class="walls">
+                  <path
+                    d="M135 180H795V595H567m-75 0H135V180M375 180V325m0 40v100m0 40v90M615 180V325m0 40v100m0 40v90M135 375h150m50 0h170m50 0h160m45 0h35M135 415h150m50 0h170m50 0h160m45 0h35"
+                  />
+                </g>
+                <g class="doors">
+                  <path
+                    d="M375 325h-40a40 40 0 0 1 40 40m240-40h-40a40 40 0 0 1 40 40M285 375v-40a40 40 0 0 1 50 40M505 415v40a40 40 0 0 0 50-40M492 595v-75a75 75 0 0 1 75 75"
+                  />
+                </g>
+                <g id="cloud-layer">
+                  <g id="static-points" />
+                  <g id="live-points" />
+                </g>
+                <g class="room-labels">
+                  <text x="245" y="332">会议室</text>
+                  <text x="490" y="352">讨论室</text>
+                  <text x="710" y="333">休息区</text>
+                  <text x="250" y="568">开放办公区</text>
+                  <text x="490" y="567">工位 A</text>
+                  <text x="711" y="550">门厅</text>
+                </g>
+                <g class="dimensions">
+                  <path
+                    d="M135 144v-12m660 12v-12M135 138H420m90 0h285M100 180H88m12 415H88m6-415v180m0 55v180"
+                  />
+                  <text x="465" y="143">19.10 m</text>
+                  <text x="99" y="390" transform="rotate(-90 99 390)">
+                    12.40 m
+                  </text>
+                </g>
+                <g id="trail-layer"><path d="M530 562V398H677" /></g>
+                <g id="route-layer" hidden>
+                  <path id="route-halo" />
+                  <path id="route-path" />
+                  <g id="goal-marker" transform="translate(310 307)">
+                    <circle r="12" />
+                    <circle r="4" />
+                    <text x="20" y="5" id="goal-marker-label">会议室</text>
+                  </g>
+                  <circle id="lookahead" cx="620" cy="395" r="4" />
+                </g>
+                <g id="robot-marker" transform="translate(680 395)">
+                  <circle class="robot-range" r="54" />
+                  <path class="robot-fov" d="M0 0 85-54a101 101 0 0 1 0 108Z" />
+                  <circle class="robot-ring" r="19" />
+                  <rect
+                    class="robot-body"
+                    x="-12"
+                    y="-9"
+                    width="24"
+                    height="18"
+                    rx="4"
+                  />
+                  <path class="robot-arrow" d="m-3-5 9 5-9 5" />
+                  <rect
+                    class="robot-label-bg"
+                    x="-28"
+                    y="30"
+                    width="56"
+                    height="22"
+                    rx="4"
+                  />
+                  <text x="0" y="45">Go2-W</text>
+                </g>
+                <g id="pose-markers">
+                  <g transform="translate(490 443)">
+                    <circle r="4" />
+                    <text x="10" y="4">A</text>
+                  </g>
+                  <g transform="translate(710 525)">
+                    <circle r="4" />
+                    <text x="10" y="4">起点</text>
+                  </g>
+                </g>
+              </g>
+            </g>
+          </svg>
+          <div class="map-top-tools">
+            <div
+              class="segmented view-options"
+              role="group"
+              aria-label="显示方式"
+            >
+              <button class="selected" data-view="cloud" aria-pressed="true">
+                点云</button
+              ><button data-view="grid" aria-pressed="false">栅格</button>
+            </div>
+            <button
+              class="floating-button"
+              id="layers-button"
+              aria-label="图层设置"
+              title="图层设置"
+              aria-expanded="false"
+            >
+              <svg class="icon" aria-hidden="true"><use href="#layers" /></svg>
+            </button>
+          </div>
+          <div class="map-controls">
+            <button id="zoom-in" aria-label="放大地图" title="放大地图">
+              +</button
+            ><button id="zoom-out" aria-label="缩小地图" title="缩小地图">
+              −</button
+            ><button
+              id="reset-view"
+              aria-label="回到默认视图"
+              title="回到默认视图"
+            >
+              <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
+            </button>
+          </div>
+          <div class="layers-popover grouped" id="layers-popover" hidden>
+            <div class="popover-title">
+              显示图层<button
+                class="icon-button"
+                id="layers-close"
+                aria-label="关闭图层设置"
+              >
+                ×
+              </button>
+            </div>
+            <label
+              ><span>实时扫描</span
+              ><input
+                class="switch"
+                type="checkbox"
+                id="show-scan"
+                checked /></label
+            ><label
+              ><span>行走轨迹</span
+              ><input class="switch" type="checkbox" id="show-trail" /></label
+            ><label
+              ><span>叠加栅格</span
+              ><input class="switch" type="checkbox" id="overlay-grid"
+            /></label>
+          </div>
+          <aside class="local-view grouped" id="local-view" hidden>
+            <div class="local-title">
+              局部避障<button
+                class="icon-button"
+                id="local-close"
+                aria-label="关闭局部避障视图"
+              >
+                ×
+              </button>
+            </div>
+            <svg
+              viewBox="0 0 240 146"
+              role="img"
+              aria-label="局部轨迹绕过障碍的示意图"
+            >
+              <defs>
+                <pattern
+                  id="local-grid"
+                  width="16"
+                  height="16"
+                  patternUnits="userSpaceOnUse"
+                >
+                  <path
+                    d="M16 0H0v16"
+                    fill="none"
+                    stroke="#dce2dc"
+                    stroke-width=".6"
+                  />
+                </pattern>
+              </defs>
+              <rect width="240" height="146" fill="url(#local-grid)" />
+              <g fill="#9da89c">
+                <rect x="40" y="26" width="33" height="53" rx="2" />
+                <rect x="158" y="52" width="39" height="34" rx="2" />
+                <rect x="95" y="19" width="21" height="21" rx="2" />
+              </g>
+              <g fill="none" stroke="#afbaac" stroke-dasharray="3 3">
+                <rect x="33" y="19" width="47" height="67" rx="4" />
+                <rect x="151" y="45" width="53" height="48" rx="4" />
+              </g>
+              <path
+                d="M120 128C98 93 104 66 127 49S147 26 147 14"
+                fill="none"
+                stroke="#4b7258"
+                stroke-width="2.5"
+              />
+              <path d="m120 117 6 14h-12Z" fill="#253832" />
+              <circle cx="147" cy="14" r="4" fill="#c37b50" />
+            </svg>
+          </aside>
+          <div class="map-status">
+            <i class="status-dot"></i><span id="motion-status">准备就绪</span
+            ><span class="mode-tag">模拟地图</span>
+          </div>
+          <div class="scale"><span>2 m</span><i></i></div>
+          <div class="pick-notice" id="pick-notice" hidden>
+            <span>轻点地图，选择目的地</span
+            ><button id="cancel-pick">取消</button>
+          </div>
+          <div class="stop-overlay" id="stop-overlay" hidden>
+            <span class="stop-symbol">Ⅱ</span>
+            <h2>已请求停止运动</h2>
+            <p>模拟运动已停止。</p>
+            <button class="primary" id="release-stop">返回检查</button>
           </div>
         </div>
-        <div class="pip-body">
-          <svg viewBox="0 0 220 180" preserveAspectRatio="xMidYMid slice">
-            <rect width="220" height="180" fill="#0d1720"/>
-            <!-- 占用栅格 -->
-            <g id="pip-occ"></g>
-            <!-- 膨胀层 -->
-            <g id="pip-inflate"></g>
-            <!-- A* 搜索树 -->
-            <g id="pip-astar" stroke="#6a5acd" stroke-width="1" fill="none" opacity=".55"></g>
-            <!-- 初始轨迹 -->
-            <path id="pip-init" stroke="#ffb347" stroke-width="1.6" fill="none"
-                  stroke-dasharray="3 3" opacity=".8"/>
-            <!-- 优化后 B 样条 -->
-            <path id="pip-bspline" stroke="#00e5c0" stroke-width="2.6" fill="none"
-                  stroke-linecap="round"/>
-            <!-- 目标 -->
-            <circle id="pip-goal" r="4.5" fill="#ff4d6d"/>
-            <!-- 机体 -->
-            <g transform="translate(110,140)">
-              <circle r="7" fill="#00e5c0" opacity=".25"/>
-              <circle r="4" fill="#00e5c0"/>
-              <path d="M 0 -8 L 3 2 L 0 0 L -3 2 Z" fill="#0d1720"/>
-            </g>
-            <!-- 视场 -->
-            <path d="M 110 140 L 40 20 A 150 150 0 0 1 180 20 Z"
-                  fill="#00e5c0" opacity=".05"/>
-          </svg>
-        </div>
-        <div class="pip-foot">
-          <label class="tg dark"><input type="checkbox" checked><i class="sw occ"></i>占用</label>
-          <label class="tg dark"><input type="checkbox" checked><i class="sw bi"></i>B样条</label>
-          <label class="tg dark"><input type="checkbox"><i class="sw ast"></i>A*搜索</label>
-          <label class="tg dark"><input type="checkbox"><i class="sw ini"></i>初始轨迹</label>
-        </div>
+      </section>
+    </main>
+    <dialog id="settings-dialog">
+      <div class="sheet-header">
+        <h2>更多设置</h2>
+        <button class="done-button" data-close="settings-dialog">完成</button>
       </div>
-
-      <!-- PiP 恢复按钮（关闭后显示） -->
-      <button class="pip-restore" id="pip-restore" hidden>局部规划器</button>
-
-    </div>
-
-    <!-- 状态条 -->
-    <div class="statusbar">
-      <div class="sb-item"><span class="sb-label">定位</span><span class="sb-value ok">已接受 0.92</span></div>
-      <div class="sb-item"><span class="sb-label">控制器</span><span class="sb-value">统一 · track</span></div>
-      <div class="sb-item"><span class="sb-label">速度</span><span class="sb-value mono">0.00 m/s</span></div>
-      <div class="sb-item"><span class="sb-label">桥</span><span class="sb-value off">已禁用</span></div>
-      <div class="sb-item grow"></div>
-      <div class="sb-item"><span class="sb-label">位姿</span><span class="sb-value mono">x 3.12  y −1.35  yaw 90°</span></div>
-    </div>
-
-  </section>
-</main>
-
-<!-- ══════════════ 命名弹框 ══════════════ -->
-<div class="modal" id="name-modal" hidden>
-  <div class="modal-card">
-    <h3>结束建图</h3>
-    <p class="modal-desc">给这次建图起个名字，数据会存到以日期开头的项目文件夹。</p>
-
-    <div class="field">
-      <label class="flabel">地图名称</label>
-      <input class="input" id="name-input" placeholder="例如：门厅" autocomplete="off">
-    </div>
-
-    <div class="field">
-      <label class="flabel">将创建</label>
-      <div class="path-preview">maps/<b id="path-preview">2026-05-10_门厅</b>/</div>
-    </div>
-
-    <div class="modal-actions">
-      <button class="btn ghost" id="name-cancel">取消</button>
-      <button class="btn primary" id="name-ok">创建项目</button>
-    </div>
-  </div>
-</div>
-
-<script src="app.js"></script>
-</body>
+      <div class="settings-group grouped">
+        <label class="setting-row" for="localization-backend"
+          ><span>定位方式</span
+          ><select id="localization-backend">
+            <option value="open3d">自动匹配</option>
+            <option value="python">指定初始点位</option>
+          </select></label
+        >
+      </div>
+      <p class="sheet-note option-note">
+        指定起点时使用手动定位方式；切换方式前需结束当前定位。
+      </p>
+      <div class="settings-group grouped">
+        <div class="setting-row">
+          <label for="speed">速度上限</label
+          ><span><output for="speed" id="speed-value">0.20</output> m/s</span>
+        </div>
+        <div class="slider-row">
+          <span>慢</span
+          ><input
+            id="speed"
+            type="range"
+            min="0.1"
+            max="0.35"
+            step="0.05"
+            value="0.2"
+          /><span>快</span>
+        </div>
+        <label class="setting-row" for="avoidance"
+          ><span>局部避障</span
+          ><input class="switch" id="avoidance" type="checkbox" /></label
+        ><label class="setting-row" for="show-local"
+          ><span>显示局部视图</span
+          ><input class="switch" id="show-local" type="checkbox"
+        /></label>
+      </div>
+      <div class="settings-group grouped">
+        <button class="setting-row" id="save-pose">
+          <span>暂存当前位置</span
+          ><svg class="icon" aria-hidden="true">
+            <use href="#chevron" />
+          </svg></button
+        ><label class="setting-row" for="start-pose"
+          ><span>起始点位</span
+          ><select id="start-pose" disabled>
+            <option value="hall">门厅入口</option>
+            <option value="desk">工位 A</option>
+          </select></label
+        >
+      </div>
+      <div class="settings-group grouped">
+        <label class="setting-row" for="start-yaw"
+          ><span>初始朝向（度）</span
+          ><input
+            id="start-yaw"
+            type="number"
+            min="-180"
+            max="180"
+            step="15"
+            value="0" /></label
+        ><label class="setting-row" for="goal-yaw"
+          ><span>到达朝向（度）</span
+          ><input
+            id="goal-yaw"
+            type="number"
+            min="-180"
+            max="180"
+            step="15"
+            value="0" /></label
+        ><label class="setting-row" for="robot-radius"
+          ><span>车体半径（米）</span
+          ><input
+            id="robot-radius"
+            type="number"
+            min="0.2"
+            max="1.5"
+            step="0.05"
+            value="0.55"
+        /></label>
+      </div>
+      <details class="advanced">
+        <summary>地图处理与定位信息</summary>
+        <div class="grouped">
+          <label class="setting-row"
+            >采样间距（米）<input
+              id="sample"
+              type="number"
+              min="0.01"
+              max="1"
+              step="0.01"
+              value="0.05" /></label
+          ><label class="setting-row"
+            >栅格尺寸（米）<input
+              id="resolution"
+              type="number"
+              min="0.1"
+              max="0.5"
+              step="0.05"
+              value="0.3"
+          /></label>
+          <div class="setting-row"><span>匹配度</span><span>0.92</span></div>
+          <div class="setting-row">
+            <span>匹配误差</span><span>0.06 m</span>
+          </div>
+        </div>
+      </details>
+      <p class="sheet-note">设置只作用于当前界面演示。</p>
+    </dialog>
+    <dialog id="project-dialog">
+      <div class="sheet-header">
+        <h2>选择地图</h2>
+        <button class="done-button" data-close="project-dialog">完成</button>
+      </div>
+      <div class="grouped project-list">
+        <button data-project="一层门厅">
+          <span>一层门厅</span><span class="project-check">✓</span></button
+        ><button data-project="三层走廊">
+          <span>三层走廊</span
+          ><span class="project-check" hidden>✓</span></button
+        ><button data-project="实验室" disabled title="请先生成完整导航地图包">
+          <span>实验室</span><span class="project-check" hidden>✓</span>
+        </button>
+      </div>
+      <p class="sheet-note">项目切换为交互示意，使用同一份演示地图。</p>
+    </dialog>
+    <dialog id="alignment-dialog">
+      <div class="sheet-header">
+        <h2>确认定位</h2>
+        <button class="done-button" data-close="alignment-dialog">稍后</button>
+      </div>
+      <p class="alignment-description">
+        请对照地图检查机器人的位置与朝向。确认后准备导航服务，再规划到目的地。
+      </p>
+      <label class="alignment-checkbox"
+        ><input
+          type="checkbox"
+          id="alignment-confirm"
+        />位置与朝向正确（演示）</label
+      ><button id="alignment-start" class="primary" disabled>确认并规划</button>
+      <p class="sheet-note">本页仅模拟接口状态，不启动硬件服务。</p>
+    </dialog>
+    <dialog id="confirm-dialog">
+      <div class="confirmation">
+        <span class="confirm-icon"
+          ><svg class="icon" aria-hidden="true"><use href="#route" /></svg
+        ></span>
+        <h2>前往<span id="confirm-goal">会议室</span>？</h2>
+        <p>将开始模拟导航。<br />不会向机器人发送运动指令。</p>
+      </div>
+      <div class="dialog-buttons">
+        <button class="secondary" data-close="confirm-dialog">取消</button
+        ><button class="primary" id="confirm-start">开始</button>
+      </div>
+    </dialog>
+    <dialog id="name-dialog">
+      <form id="name-form">
+        <div class="sheet-header">
+          <h2 id="name-title">暂存点位</h2>
+          <button type="button" class="done-button" data-close="name-dialog">
+            取消
+          </button>
+        </div>
+        <label class="field-label" for="name-input" id="name-label"
+          >点位名称</label
+        ><input
+          class="name-input"
+          id="name-input"
+          autocomplete="off"
+          placeholder="例如：门厅入口"
+          required
+          maxlength="32"
+        />
+        <p class="error-message" id="name-error" hidden>
+          请输入名称，避免使用斜杠或特殊路径字符。
+        </p>
+        <button class="primary" type="submit">保存</button>
+      </form>
+    </dialog>
+    <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <script src="app.js?v=3"></script>
+  </body>
 </html>

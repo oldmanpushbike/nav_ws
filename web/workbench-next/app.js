@@ -1,276 +1,994 @@
-// 界面原型：场景切换 / 视图模式 / PiP / 命名弹框
-// 全部使用假数据，目的只是确认布局与交互；后续替换为 roslib 与工作台 API。
-
-(function () {
-  'use strict';
-
-  const $  = (s, r) => (r || document).querySelector(s);
-  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
-
-  // ═══════════ 场景切换 ═══════════
-  $$('.scene').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      const id = btn.dataset.scene;
-      $$('.scene').forEach(function (b) {
-        const on = b === btn;
-        b.classList.toggle('is-active', on);
-        b.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      $$('.scene-panel').forEach(function (p) {
-        p.classList.toggle('is-active', p.dataset.panel === id);
-      });
-    });
-  });
-
-  // ═══════════ 视图模式：点云 / 栅格 / 叠加 ═══════════
-  const svgCloud = $('#svg-cloud');
-  const svgGrid  = $('#svg-grid');
-
-  $$('.seg-btn').forEach(function (b) {
-    b.addEventListener('click', function () {
-      const mode = b.dataset.view;
-      $$('.seg-btn').forEach(x => x.classList.toggle('is-on', x === b));
-
-      svgCloud.style.display = (mode === 'grid') ? 'none' : '';
-      svgGrid.style.display  = (mode === 'cloud') ? 'none' : '';
-
-      // 叠加模式下点云变淡
-      svgCloud.style.opacity = (mode === 'both') ? '.55' : '1';
-
-      // 对应图层组高亮，无关的变灰
-      $$('.lg[data-for]').forEach(function (g) {
-        const f = g.dataset.for;
-        const related = mode === 'both' || f === mode;
-        g.classList.toggle('is-dim', !related);
-      });
-    });
-  });
-
-  // 生成模拟点云（静态地图 + 实时扫描）
-  function makeCloud(host, n, cx, cy, rx, ry, jitter) {
-    const ns = 'http://www.w3.org/2000/svg';
-    for (let i = 0; i < n; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const r = Math.pow(Math.random(), 0.6);
-      const x = cx + Math.cos(a) * rx * r + (Math.random() - .5) * jitter;
-      const y = cy + Math.sin(a) * ry * r + (Math.random() - .5) * jitter;
-      const c = document.createElementNS(ns, 'circle');
-      c.setAttribute('cx', x.toFixed(1));
-      c.setAttribute('cy', y.toFixed(1));
-      c.setAttribute('r', (Math.random() * 1.1 + 0.5).toFixed(2));
-      host.appendChild(c);
-    }
+/* Interface-contract prototype. Requests are simulated and never sent to ROS. */
+(() => {
+  "use strict";
+  const $ = (s) => document.querySelector(s),
+    $$ = (s) => [...document.querySelectorAll(s)];
+  const visible = (s, on) => $(s).toggleAttribute("hidden", !on);
+  const goals = {
+    meeting: { name: "会议室", x: 310, y: 307 },
+    desk: { name: "工位 A", x: 530, y: 443 },
+    entrance: { name: "门厅入口", x: 737, y: 450 },
+  };
+  const state = {
+    scene: "nav",
+    goal: "meeting",
+    robot: { x: 680, y: 395 },
+    route: [],
+    distance: 0,
+    progress: 0,
+    localized: false,
+    confirmed: false,
+    prepared: false,
+    pathReady: false,
+    running: false,
+    stopped: false,
+    busy: false,
+    operation: "",
+    epoch: 0,
+    phase: "idle",
+    backend: "open3d",
+    controllerMode: "unified",
+    picking: false,
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+    frame: 0,
+    last: 0,
+    view: "cloud",
+    stage: 0,
+    nameMode: "pose",
+    mapName: "一层门厅",
+    mappingFile: "fastlio_demo/scans.pcd",
+    candidateReady: false,
+  };
+  let pointer = null,
+    toastTimer,
+    seed = 4217;
+  const random = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  function toast(message) {
+    $("#toast").textContent = message;
+    visible("#toast", true);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => visible("#toast", false), 3300);
   }
-  // 房间轮廓：用密集点勾边，模拟墙面点云
-  function outline(host, x, y, w, h, n) {
-    const ns = 'http://www.w3.org/2000/svg';
-    const per = 2 * (w + h);
-    for (let i = 0; i < n; i++) {
-      let d = Math.random() * per, px, py;
-      if (d < w)            { px = x + d;             py = y; }
-      else if (d < w + h)   { px = x + w;             py = y + (d - w); }
-      else if (d < 2*w + h) { px = x + w - (d - w - h); py = y + h; }
-      else                  { px = x;                 py = y + h - (d - 2*w - h); }
-      const c = document.createElementNS(ns, 'circle');
-      c.setAttribute('cx', (px + (Math.random()-.5)*3).toFixed(1));
-      c.setAttribute('cy', (py + (Math.random()-.5)*3).toFixed(1));
-      c.setAttribute('r', (Math.random()*1.2+0.4).toFixed(2));
-      host.appendChild(c);
-    }
+  function setStatus(message) {
+    $("#motion-status").textContent = message;
   }
-
-  const staticHost = $('#static-cloud');
-  outline(staticHost, 130, 110, 560, 290, 2600);
-  // 内部隔断
-  outline(staticHost, 380, 110, 0, 150, 500);
-  outline(staticHost, 380, 300, 130, 0, 400);
-
-  const liveHost = $('#live-cloud');
-  outline(liveHost, 540, 160, 120, 110, 700);
-
-  // ═══════════ 栅格地图模拟 ═══════════
-  (function buildGrid() {
-    const ns = 'http://www.w3.org/2000/svg';
-    const host = $('#grid-cells');
-    const cell = 16, x0 = 130, y0 = 110, cols = 35, rows = 18;
-
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const x = x0 + c * cell, y = y0 + r * cell;
-        // 房间内部：可通行（绿）
-        const inside = (c > 0 && r > 0 && c < cols - 1 && r < rows - 1);
-        // 中间隔断
-        const wall1 = (Math.abs(c - 16) < 1 && r < 10);
-        const wall2 = (Math.abs(r - 11) < 1 && c > 16 && c < 25);
-        // 障碍物
-        const obst = (c > 5 && c < 8 && r > 4 && r < 7) || (c > 26 && c < 30 && r > 12 && r < 15);
-
-        const rc = document.createElementNS(ns, 'rect');
-        rc.setAttribute('x', x + 1); rc.setAttribute('y', y + 1);
-        rc.setAttribute('width', cell - 2); rc.setAttribute('height', cell - 2);
-        rc.setAttribute('rx', 2);
-
-        if (!inside) {
-          rc.setAttribute('fill', '#dfe6ec');           // 外部
-        } else if (wall1 || wall2) {
-          rc.setAttribute('fill', 'var(--lyr-pre)');    // 预禁行
-          rc.setAttribute('opacity', '.75');
-        } else if (obst) {
-          rc.setAttribute('fill', 'var(--lyr-occ)');    // 占据
-          rc.setAttribute('opacity', '.85');
-        } else if (r >= 13 && r <= 16 && c >= 18 && c <= 22) {
-          rc.setAttribute('fill', 'var(--lyr-risk)');   // 风险（机器人附近）
-          rc.setAttribute('opacity', '.55');
-        } else {
-          rc.setAttribute('fill', 'var(--lyr-trav)');   // 可通行
-          rc.setAttribute('opacity', '.26');
-        }
-        host.appendChild(rc);
+  // Trace the planned API contract for review/testing; this is not a transport.
+  function intent(action, data = {}, method = "POST", path = "/api/action") {
+    const detail = { method, path, ...(action ? { action } : {}), ...data };
+    document.dispatchEvent(new CustomEvent("prototype:request", { detail }));
+  }
+  async function simulate(
+    action,
+    data = {},
+    message = "处理中…",
+    method = "POST",
+    path = "/api/action",
+  ) {
+    const epoch = state.epoch;
+    intent(action, data, method, path);
+    setStatus(message);
+    await new Promise((resolve) => setTimeout(resolve, 330));
+    if (epoch !== state.epoch) throw new Error("操作已中止，请重新准备");
+    const fault = new URLSearchParams(location.search).get("demo_fault");
+    if (fault && fault === (action || path))
+      throw new Error("模拟接口失败：" + (action || path));
+  }
+  // These demo pixel coordinates are never suitable for real robot commands.
+  function mapPose(p) {
+    return {
+      x: Number(((p.x - 572) / 34.5).toFixed(3)),
+      y: Number(((348 - p.y) / 34.5).toFixed(3)),
+      z: 0,
+      yaw: Number($("#goal-yaw").value),
+    };
+  }
+  function selectedFile() {
+    return (
+      "bundle_demo_" +
+      (state.mapName === "三层走廊"
+        ? "corridor"
+        : state.mapName === "实验室"
+          ? "lab"
+          : "hall") +
+      "/localization.pcd"
+    );
+  }
+  function stopAnimation() {
+    cancelAnimationFrame(state.frame);
+    state.running = false;
+    state.last = 0;
+  }
+  function showRobot(x, y) {
+    state.robot = { x, y };
+    $("#robot-marker").setAttribute(
+      "transform",
+      "translate(" + x + " " + y + ")",
+    );
+  }
+  function setPicking(on) {
+    state.picking = on;
+    $("#viewport").classList.toggle("picking", on);
+    visible("#pick-notice", on);
+  }
+  function transform() {
+    $("#map-transform").setAttribute(
+      "transform",
+      "translate(" +
+        (500 + state.pan.x) +
+        " " +
+        (370 + state.pan.y) +
+        ") scale(" +
+        state.zoom * 1.12 +
+        ") translate(-465 -385)",
+    );
+    $(".scale i").style.width = 52 * state.zoom + "px";
+  }
+  function zoom(delta) {
+    state.zoom = Math.min(3, Math.max(0.55, state.zoom + delta));
+    transform();
+  }
+  function length(points) {
+    return points
+      .slice(1)
+      .reduce(
+        (s, p, i) => s + Math.hypot(p[0] - points[i][0], p[1] - points[i][1]),
+        0,
+      );
+  }
+  function buildRoute() {
+    const p = state.robot,
+      g = goals[state.goal];
+    return Math.hypot(p.x - g.x, p.y - g.y) < 0.1
+      ? [
+          [p.x, p.y],
+          [g.x, g.y],
+        ]
+      : [
+          [p.x, p.y],
+          [p.x, 395],
+          [g.x, 395],
+          [g.x, g.y],
+        ];
+  }
+  function pointAt(ratio) {
+    let remaining = length(state.route) * ratio;
+    for (let i = 1; i < state.route.length; i++) {
+      const a = state.route[i - 1],
+        b = state.route[i],
+        d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (d > 0 && remaining <= d)
+        return {
+          x: a[0] + ((b[0] - a[0]) * remaining) / d,
+          y: a[1] + ((b[1] - a[1]) * remaining) / d,
+        };
+      remaining -= d;
+    }
+    const p = state.route.at(-1);
+    return { x: p[0], y: p[1] };
+  }
+  function estimate() {
+    if (!state.pathReady) {
+      $("#trip-distance").textContent = "尚未规划";
+      $("#trip-time").textContent = "";
+      return;
+    }
+    const seconds = Math.ceil(state.distance / Number($("#speed").value));
+    $("#trip-distance").textContent = state.distance.toFixed(1) + " 米";
+    $("#trip-time").textContent =
+      seconds >= 60
+        ? "约 " + Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒"
+        : "约 " + seconds + " 秒";
+  }
+  function renderNav() {
+    $("#avoidance").disabled = state.localized || state.busy;
+    $("#localization-backend").disabled = state.localized || state.busy;
+    $("#start-pose").disabled =
+      state.backend !== "python" || state.localized || state.busy;
+    $("#start-yaw").disabled =
+      state.backend !== "python" || state.localized || state.busy;
+    $("#goal-yaw").disabled = state.running || state.busy;
+    $("#save-pose").disabled = !state.confirmed || state.busy;
+    $("#navigate").textContent = state.busy
+      ? "请稍候…"
+      : state.running
+        ? "停止导航"
+        : state.phase === "arrived"
+          ? "已到达"
+          : !state.localized
+            ? "准备定位"
+            : !state.prepared
+              ? "确认定位"
+              : !state.pathReady
+                ? "规划路径"
+                : "开始导航";
+    $("#navigate").disabled =
+      state.stopped || state.busy || state.phase === "arrived";
+    visible(
+      "#end-navigation",
+      state.localized && !state.running && !state.busy,
+    );
+    $("#end-navigation").textContent = "结束定位";
+    $("#location-status").textContent = state.confirmed
+      ? "定位已确认（模拟）"
+      : state.localized
+        ? "待确认定位"
+        : "尚未定位";
+    visible(
+      "#route-layer",
+      state.pathReady && state.scene === "nav" && !state.stopped,
+    );
+    estimate();
+  }
+  function clearPreparation() {
+    state.epoch++;
+    stopAnimation();
+    if (state.localized) intent("stop_localization");
+    state.localized = false;
+    state.confirmed = false;
+    state.prepared = false;
+    state.pathReady = false;
+    state.busy = false;
+    state.operation = "";
+    state.phase = "idle";
+    setPicking(false);
+    renderNav();
+  }
+  async function prepareLocalization() {
+    state.busy = true;
+    state.operation = "nav";
+    renderNav();
+    try {
+      state.backend = $("#localization-backend").value;
+      await simulate(
+        "localize",
+        { file: selectedFile(), localization_backend: state.backend },
+        "启动定位…",
+      );
+      state.localized = true;
+      await simulate(
+        null,
+        {},
+        "等待实时里程计和匹配结果…",
+        "GET",
+        "/api/status",
+      );
+      if (state.backend === "python") {
+        const p = goals[$("#start-pose").value] || { x: 680, y: 395 };
+        await simulate(
+          "initialpose",
+          { ...mapPose(p), yaw: Number($("#start-yaw").value) },
+          "提交初值，等待重新匹配…",
+        );
+        showRobot(p.x, p.y);
       }
+      $("#alignment-confirm").checked = false;
+      $("#alignment-start").disabled = true;
+      $("#alignment-dialog").showModal();
+      setStatus("请核对位置与朝向");
+    } catch (error) {
+      clearPreparation();
+      toast(error.message);
+      setStatus("定位准备未完成，请重试");
+    } finally {
+      state.busy = false;
+      state.operation = "";
+      renderNav();
     }
-  })();
-
-  // ═══════════ 局部规划器 PiP 模拟 ═══════════
-  (function buildPip() {
-    const ns = 'http://www.w3.org/2000/svg';
-
-    // 占用栅格（障碍物）
-    const occ = $('#pip-occ');
-    const blocks = [
-      [30, 40, 26, 60], [160, 30, 30, 26], [20, 100, 40, 22],
-      [150, 96, 44, 30], [86, 26, 18, 18]
-    ];
-    blocks.forEach(function (b) {
-      const r = document.createElementNS(ns, 'rect');
-      r.setAttribute('x', b[0]); r.setAttribute('y', b[1]);
-      r.setAttribute('width', b[2]); r.setAttribute('height', b[3]);
-      r.setAttribute('rx', 2);
-      r.setAttribute('fill', '#e08a3c'); r.setAttribute('opacity', '.72');
-      occ.appendChild(r);
-    });
-
-    // 膨胀层
-    const inf = $('#pip-inflate');
-    blocks.forEach(function (b) {
-      const r = document.createElementNS(ns, 'rect');
-      r.setAttribute('x', b[0] - 6); r.setAttribute('y', b[1] - 6);
-      r.setAttribute('width', b[2] + 12); r.setAttribute('height', b[3] + 12);
-      r.setAttribute('rx', 4);
-      r.setAttribute('fill', 'none');
-      r.setAttribute('stroke', '#d64b4b');
-      r.setAttribute('stroke-opacity', '.32');
-      r.setAttribute('stroke-dasharray', '2 2');
-      inf.appendChild(r);
-    });
-
-    // A* 搜索树（示意的一堆短线）
-    const ast = $('#pip-astar');
-    let px = 110, py = 138;
-    for (let i = 0; i < 46; i++) {
-      px += (Math.random() - .45) * 13;
-      py -= Math.random() * 9 + 2;
-      const nx = px + (Math.random() - .5) * 16;
-      const ny = py - Math.random() * 10;
-      if (ny < 14) break;
-      const ln = document.createElementNS(ns, 'line');
-      ln.setAttribute('x1', px.toFixed(1)); ln.setAttribute('y1', py.toFixed(1));
-      ln.setAttribute('x2', nx.toFixed(1)); ln.setAttribute('y2', ny.toFixed(1));
-      ast.appendChild(ln);
+  }
+  async function planGoal() {
+    if (!state.prepared || state.stopped || state.busy) return;
+    if (!$("#goal-yaw").checkValidity()) return toast("请检查终点朝向。");
+    state.pathReady = false;
+    state.busy = true;
+    state.operation = "nav";
+    state.phase = "idle";
+    renderNav();
+    try {
+      await simulate("nav_goal", mapPose(goals[state.goal]), "正在规划路径…");
+      await simulate(null, {}, "等待规划器返回路径…", "GET", "/api/status");
+      state.route = buildRoute();
+      state.distance = length(state.route) / 34.5;
+      state.progress = 0;
+      const d = state.route
+        .map((p, i) => (i ? "L" : "M") + p.join(" "))
+        .join(" ");
+      $("#route-path").setAttribute("d", d);
+      $("#route-halo").setAttribute("d", d);
+      const g = goals[state.goal];
+      $("#goal-marker").setAttribute(
+        "transform",
+        "translate(" + g.x + " " + g.y + ")",
+      );
+      $("#goal-marker-label").textContent = g.name;
+      state.pathReady = true;
+      setStatus("路径已就绪，请确认后执行");
+    } catch (error) {
+      state.pathReady = false;
+      toast(error.message);
+      setStatus("未取得路径，请重试");
+    } finally {
+      state.busy = false;
+      state.operation = "";
+      renderNav();
     }
-
-    // 初始轨迹（橙色虚线，偏歪）
-    $('#pip-init').setAttribute('d',
-      'M 110 140 C 120 112 142 92 158 74 L 168 40');
-
-    // 优化后 B 样条（青色，绕开障碍）
-    $('#pip-bspline').setAttribute('d',
-      'M 110 140 C 96 120 88 96 96 72 C 104 48 130 36 152 28');
-
-    // 目标
-    const g = $('#pip-goal');
-    g.setAttribute('cx', 152); g.setAttribute('cy', 28);
-  })();
-
-  // PiP 关闭 / 放大
-  const pip = $('#pip');
-  const restore = $('#pip-restore');
-
-  $('#pip-close').addEventListener('click', function () {
-    pip.hidden = true;
-    restore.hidden = false;
-  });
-  restore.addEventListener('click', function () {
-    pip.hidden = false;
-    restore.hidden = true;
-  });
-  $('#pip-expand').addEventListener('click', function () {
-    pip.classList.toggle('is-expanded');
-    this.textContent = pip.classList.contains('is-expanded') ? '⤡' : '⤢';
-  });
-
-  // ═══════════ 滑块数值 ═══════════
-  $$('.range').forEach(function (r) {
-    const out = r.parentElement.querySelector('.v');
-    if (!out) return;
-    const sync = () => { out.textContent = Number(r.value).toFixed(2); };
-    r.addEventListener('input', sync);
-    sync();
-  });
-
-  // ═══════════ 命名弹框 ═══════════
-  const modal   = $('#name-modal');
-  const input   = $('#name-input');
-  const preview = $('#path-preview');
-
-  function today() {
-    const d = new Date();
-    const p = n => String(n).padStart(2, '0');
-    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   }
-
-  function syncPreview() {
-    const raw = input.value.trim();
-    preview.textContent = today() + '_' + (raw || '未命名');
+  async function startNavigation() {
+    $("#confirm-dialog").close();
+    if (state.stopped || state.busy || !state.confirmed || !state.pathReady)
+      return;
+    state.busy = true;
+    state.operation = "nav";
+    renderNav();
+    try {
+      await simulate("nav_execute", {}, "执行请求已提交，等待控制器…");
+      await simulate(null, {}, "等待控制器反馈运行状态…", "GET", "/api/status");
+      state.running = true;
+      state.last = 0;
+      state.phase = "running";
+      setStatus("导航中（模拟）");
+      state.frame = requestAnimationFrame(tick);
+    } catch (error) {
+      state.pathReady = false;
+      toast(error.message);
+      setStatus("执行未确认，请重新规划");
+    } finally {
+      state.busy = false;
+      state.operation = "";
+      renderNav();
+    }
   }
-
-  function openModal() {
-    input.value = '';
-    syncPreview();
-    modal.hidden = false;
-    setTimeout(() => input.focus(), 60);
+  function stopNavigation(reached = false) {
+    if (!reached) intent("nav_stop");
+    stopAnimation();
+    state.pathReady = false;
+    state.phase = reached ? "arrived" : "idle";
+    setStatus(reached ? "已到达（模拟）" : "已请求停止，需重新规划");
+    renderNav();
   }
-  function closeModal() { modal.hidden = true; }
-
-  // 演示入口：点「结束其它录制」弹出命名框
-  // （真实流程里这个按钮是「结束建图」）
-  const firstGhost = $('.scene-panel[data-panel="map"] .btn.ghost');
-  if (firstGhost) {
-    firstGhost.textContent = '结束建图（演示命名弹框）';
-    firstGhost.addEventListener('click', openModal);
+  function tick(time) {
+    if (!state.running) return;
+    const dt = state.last ? Math.min((time - state.last) / 1000, 0.1) : 0;
+    state.last = time;
+    state.progress = Math.min(
+      1,
+      state.progress +
+        (dt * Number($("#speed").value)) / Math.max(0.01, state.distance),
+    );
+    const p = pointAt(state.progress);
+    showRobot(p.x, p.y);
+    if (state.progress >= 1) {
+      stopNavigation(true);
+      return;
+    }
+    state.frame = requestAnimationFrame(tick);
   }
-
-  input.addEventListener('input', syncPreview);
-  input.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter')  { e.preventDefault(); confirmName(); }
-    if (e.key === 'Escape') { closeModal(); }
-  });
-  $('#name-cancel').addEventListener('click', closeModal);
-  $('#name-ok').addEventListener('click', confirmName);
-  modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
-
-  function confirmName() {
-    const name = input.value.trim() || '未命名';
-    const folder = today() + '_' + name;
-    console.info('[原型] 将创建项目目录 maps/' + folder + '/');
-    closeModal();
-  }
-
-  // ═══════════ 其余按钮：仅日志 ═══════════
-  $$('.btn, .chip, .pip-btn, .stop-btn').forEach(function (b) {
-    if (b.id === 'pip-close' || b.id === 'pip-expand') return;
-    if (b === firstGhost) return;
-    b.addEventListener('click', function () {
-      console.info('[原型] 未接后端：' + (b.textContent || '').trim());
+  $("#navigate").onclick = async () => {
+    if (state.stopped || state.busy) return;
+    if (state.running) {
+      stopNavigation();
+      return;
+    }
+    if (!state.localized) {
+      await prepareLocalization();
+      return;
+    }
+    if (!state.prepared) {
+      $("#alignment-dialog").showModal();
+      return;
+    }
+    if (!state.pathReady) {
+      await planGoal();
+      return;
+    }
+    if (state.distance < 0.15) return toast("已在目标附近，请选择其他目的地。");
+    $("#confirm-goal").textContent = goals[state.goal].name;
+    $("#confirm-dialog").showModal();
+  };
+  $("#confirm-start").onclick = startNavigation;
+  $("#end-navigation").onclick = () => {
+    intent("nav_stop");
+    clearPreparation();
+    setStatus("定位与导航已结束（模拟）");
+  };
+  $("#alignment-confirm").onchange = () =>
+    ($("#alignment-start").disabled = !$("#alignment-confirm").checked);
+  $("#alignment-start").onclick = async () => {
+    if (!$("#alignment-confirm").checked || state.stopped || state.busy) return;
+    $("#alignment-dialog").close();
+    state.confirmed = true;
+    state.busy = true;
+    state.operation = "nav";
+    renderNav();
+    try {
+      state.controllerMode = $("#avoidance").checked
+        ? "unified_scan"
+        : "unified";
+      await simulate(
+        "start_nav",
+        { controller_mode: state.controllerMode },
+        "启动导航服务，保持指令桥禁用…",
+      );
+      state.prepared = true;
+    } catch (error) {
+      state.prepared = false;
+      toast(error.message);
+      setStatus("导航服务未启动，请重试");
+    } finally {
+      state.busy = false;
+      state.operation = "";
+      renderNav();
+    }
+    if (state.prepared) await planGoal();
+  };
+  function selectGoal(id, button) {
+    if (state.stopped || state.busy) return toast("请先完成当前操作。");
+    if (state.running) return toast("请先停止导航。");
+    state.goal = id;
+    state.pathReady = false;
+    state.phase = "idle";
+    setPicking(false);
+    $$(".place").forEach((b) => {
+      b.classList.toggle("selected", b === button);
+      b.setAttribute("aria-pressed", String(b === button));
     });
+    renderNav();
+    if (state.prepared) void planGoal();
+    else setStatus("请先准备定位");
+  }
+  $$("[data-goal]").forEach(
+    (b) => (b.onclick = () => selectGoal(b.dataset.goal, b)),
+  );
+  function setScene(scene) {
+    if (scene === state.scene) return;
+    if (state.stopped || state.busy) return toast("请先完成当前操作。");
+    if (state.running) return toast("请先停止导航。");
+    if ([1, 2].includes(state.stage))
+      return toast("请先结束建图并保留或放弃点云。");
+    clearPreparation();
+    state.scene = scene;
+    $$("[data-scene]").forEach((b) => {
+      b.classList.toggle("selected", b.dataset.scene === scene);
+      b.setAttribute("aria-pressed", String(b.dataset.scene === scene));
+    });
+    $$("[data-panel]").forEach((p) => (p.hidden = p.dataset.panel !== scene));
+    updateView();
+    updateLocal();
+    if (scene === "map") updateMapping();
+    else {
+      renderNav();
+      setStatus("请先准备定位");
+    }
+  }
+  $$("[data-scene]").forEach(
+    (b) => (b.onclick = () => setScene(b.dataset.scene)),
+  );
+  $("#emergency").onclick = () => {
+    if (state.stopped) return;
+    intent("nav_stop");
+    stopAnimation();
+    state.stopped = true;
+    state.pathReady = false;
+    state.phase = "idle";
+    if (state.operation !== "map") {
+      state.epoch++;
+      state.busy = false;
+      state.operation = "";
+    }
+    setPicking(false);
+    $$("dialog[open]").forEach((d) => d.close());
+    visible("#stop-overlay", true);
+    $("#emergency").setAttribute("aria-pressed", "true");
+    $("#mapping-action").disabled = true;
+    renderNav();
+    $("#stop-overlay p").textContent =
+      state.operation === "map"
+        ? "地图任务仍在后台处理，请返回后查看状态。"
+        : state.stage === 1
+          ? "点云录制仍在继续，请返回后结束建图。"
+          : "网页停止会禁用指令桥，不代替硬件急停。";
+    setStatus("已请求停止运动（模拟）");
+  };
+  $("#release-stop").onclick = () => {
+    state.stopped = false;
+    visible("#stop-overlay", false);
+    $("#emergency").setAttribute("aria-pressed", "false");
+    if (state.scene === "map") updateMapping();
+    else {
+      renderNav();
+      setStatus(state.prepared ? "请重新规划路径" : "请先准备定位");
+    }
+    toast("已返回检查，未重新使能运动。");
+  };
+  $("#pick-goal").onclick = () => {
+    if (state.stopped || state.busy) return toast("请先完成当前操作。");
+    if (state.running) return toast("请先停止导航。");
+    state.pathReady = false;
+    state.phase = "idle";
+    renderNav();
+    setPicking(true);
+  };
+  $("#cancel-pick").onclick = () => setPicking(false);
+  function svgPoint(event) {
+    return new DOMPoint(event.clientX, event.clientY).matrixTransform(
+      $("#map-svg").getScreenCTM().inverse(),
+    );
+  }
+  $("#map-svg").addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || state.stopped) return;
+    if (state.picking) {
+      const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(
+        $("#map-transform").getScreenCTM().inverse(),
+      );
+      if (p.x < 140 || p.x > 790 || p.y < 185 || p.y > 590)
+        return toast("请在地图范围内选点。");
+      goals.manual = { name: "自选位置", x: p.x, y: p.y };
+      selectGoal("manual", null);
+      return;
+    }
+    pointer = {
+      id: event.pointerId,
+      start: svgPoint(event),
+      pan: { ...state.pan },
+    };
+    $("#map-svg").setPointerCapture(event.pointerId);
+    $("#viewport").classList.add("dragging");
   });
+  $("#map-svg").addEventListener("pointermove", (event) => {
+    if (!pointer || pointer.id !== event.pointerId) return;
+    const p = svgPoint(event);
+    state.pan = {
+      x: pointer.pan.x + p.x - pointer.start.x,
+      y: pointer.pan.y + p.y - pointer.start.y,
+    };
+    transform();
+  });
+  function endDrag() {
+    pointer = null;
+    $("#viewport").classList.remove("dragging");
+  }
+  $("#map-svg").addEventListener("pointerup", endDrag);
+  $("#map-svg").addEventListener("pointercancel", endDrag);
+  $("#map-svg").addEventListener(
+    "wheel",
+    (event) => {
+      event.preventDefault();
+      zoom(event.deltaY > 0 ? -0.08 : 0.08);
+    },
+    { passive: false },
+  );
+  $("#zoom-in").onclick = () => zoom(0.15);
+  $("#zoom-out").onclick = () => zoom(-0.15);
+  $("#reset-view").onclick = () => {
+    state.zoom = 1;
+    state.pan = { x: 0, y: 0 };
+    transform();
+  };
+  function updateView() {
+    visible("#cloud-layer", state.view === "cloud");
+    visible("#grid-layer", state.view === "grid" || $("#overlay-grid").checked);
+  }
+  $$("[data-view]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        state.view = b.dataset.view;
+        $$("[data-view]").forEach((t) => {
+          t.classList.toggle("selected", t === b);
+          t.setAttribute("aria-pressed", String(t === b));
+        });
+        updateView();
+      }),
+  );
+  $("#show-scan").onchange = () =>
+    visible("#live-points", $("#show-scan").checked);
+  $("#show-trail").onchange = () =>
+    visible("#trail-layer", $("#show-trail").checked);
+  $("#overlay-grid").onchange = updateView;
+  function closeLayers() {
+    visible("#layers-popover", false);
+    $("#layers-button").setAttribute("aria-expanded", "false");
+  }
+  $("#layers-button").onclick = () => {
+    const on = $("#layers-popover").hidden;
+    visible("#layers-popover", on);
+    $("#layers-button").setAttribute("aria-expanded", String(on));
+  };
+  $("#layers-close").onclick = closeLayers;
+  function updateLocal() {
+    visible(
+      "#local-view",
+      $("#show-local").checked &&
+        $("#avoidance").checked &&
+        state.scene === "nav",
+    );
+  }
+  $("#show-local").onchange = updateLocal;
+  $("#avoidance").onchange = () => {
+    if (state.localized || state.busy) {
+      $("#avoidance").checked = state.controllerMode === "unified_scan";
+      toast("请先结束定位，再切换避障模式。");
+      return;
+    }
+    updateLocal();
+  };
+  $("#local-close").onclick = () => {
+    $("#show-local").checked = false;
+    updateLocal();
+  };
+  $("#settings-button").onclick = () => $("#settings-dialog").showModal();
+  $("#speed").oninput = () => {
+    $("#speed-value").textContent = Number($("#speed").value).toFixed(2);
+    estimate();
+    document.dispatchEvent(
+      new CustomEvent("prototype:request", {
+        detail: {
+          transport: "ROS",
+          topic: "/nav_speed_limit",
+          type: "std_msgs/msg/Float32MultiArray",
+          data: [Number($("#speed").value), 0.6],
+        },
+      }),
+    );
+  };
+  $("#goal-yaw").onchange = () => {
+    if (state.running || state.busy) {
+      toast("停止导航后重新规划，终点朝向才会生效。");
+      return;
+    }
+    state.pathReady = false;
+    state.phase = "idle";
+    renderNav();
+    if (state.prepared) void planGoal();
+  };
+  $("#localization-backend").onchange = () => {
+    if (state.localized || state.busy) {
+      $("#localization-backend").value = state.backend;
+      toast("请先结束定位。");
+      return;
+    }
+    state.backend = $("#localization-backend").value;
+    $("#start-pose").disabled = state.backend !== "python";
+  };
+  $("#start-pose").onchange = () => toast("初始点位将在下次手动定位时提交。");
+  $("#map-picker").onclick = () => {
+    if (state.running || state.busy || state.stopped)
+      return toast("请先结束当前操作。");
+    $("#project-dialog").showModal();
+  };
+  $$("[data-project]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        if (state.running || state.busy || [1, 2].includes(state.stage))
+          return toast("请先结束当前任务。");
+        clearPreparation();
+        state.mapName = b.dataset.project;
+        $("#current-map").textContent = state.mapName;
+        $$("[data-project]").forEach(
+          (p) => (p.querySelector(".project-check").hidden = p !== b),
+        );
+        showRobot(680, 395);
+        $("#project-dialog").close();
+        renderNav();
+        setStatus("地图已切换，需重新定位");
+      }),
+  );
+  $("#save-pose").onclick = () => {
+    if (!state.confirmed || state.stopped)
+      return toast("请先确认有效定位，再暂存位置。");
+    $("#settings-dialog").close();
+    $("#name-input").value = "";
+    visible("#name-error", false);
+    $("#name-dialog").showModal();
+  };
+  $("#name-form").onsubmit = (event) => {
+    event.preventDefault();
+    const name = $("#name-input").value.trim();
+    if (!name || /[\\/:*?"<>|]/.test(name) || name === "." || name === "..") {
+      visible("#name-error", true);
+      $("#name-input").focus();
+      return;
+    }
+    const id = "saved-" + Date.now();
+    goals[id] = { name, x: state.robot.x, y: state.robot.y };
+    $("#start-pose").add(new Option(name, id));
+    const button = document.createElement("button");
+    button.className = "place";
+    button.dataset.goal = id;
+    button.setAttribute("aria-pressed", "false");
+    const label = document.createElement("span");
+    label.className = "row-content";
+    const strong = document.createElement("strong");
+    strong.textContent = name;
+    const small = document.createElement("small");
+    small.textContent = "仅本次会话";
+    label.append(strong, small);
+    const check = document.createElement("span");
+    check.className = "selection-check";
+    check.textContent = "✓";
+    button.append(label, check);
+    button.onclick = () => selectGoal(id, button);
+    $("#places").insertBefore(button, $("#pick-goal"));
+    $("#name-dialog").close();
+    toast("已暂存到本次会话，刷新后清除。");
+  };
+  const mappingCopy = [
+    ["先记录周围的空间", "开始后遥控机器人缓慢经过建图区域。", "开始建图"],
+    ["正在记录空间", "结束后等待点云写入，再决定保留或放弃。", "结束建图"],
+    [
+      "检查本次点云",
+      "保留前请确认地图完整，未处理的点云还不能导航。",
+      "保留地图",
+    ],
+    ["整理已保留的点云", "预处理会生成新文件，并保留原始点云。", "处理点云"],
+    ["先识别地面候选", "从本次处理的点云中提取候选平面。", "识别地面"],
+    [
+      "确认候选是地面",
+      "候选可能是桌面或天花板，请对照地图目视确认。",
+      "确认地面并找平",
+    ],
+    [
+      "生成配套导航地图",
+      "使用找平后的文件生成定位图、规划层及清单。",
+      "生成导航地图",
+    ],
+    [
+      "地图包已完成",
+      "演示流程完成；实际结果仍需预览和完整性校验。",
+      "新建另一张地图",
+    ],
+  ];
+  function updateMapping() {
+    const copy = mappingCopy[state.stage];
+    $("#mapping-title").textContent = copy[0];
+    $("#mapping-description").textContent = copy[1];
+    $("#mapping-action").textContent = state.busy ? "处理中…" : copy[2];
+    $("#mapping-action").disabled =
+      state.stopped ||
+      state.busy ||
+      (state.stage === 5 && !$("#ground-confirm").checked);
+    const active = state.stage <= 2 ? 0 : state.stage <= 6 ? 1 : 2;
+    $$(".mapping-steps li").forEach((li, i) => {
+      li.classList.toggle("current", i === active);
+      li.classList.toggle("done", i < active);
+    });
+    visible("#discard-map", state.stage === 2 && !state.busy);
+    visible("#ground-choice", state.stage === 5);
+    $("#viewport").classList.toggle(
+      "checking-ground",
+      state.stage === 5 && state.scene === "map",
+    );
+    visible(
+      "#grid-layer",
+      (state.stage >= 5 && state.scene === "map") ||
+        state.view === "grid" ||
+        $("#overlay-grid").checked,
+    );
+    if (!state.stopped)
+      setStatus(
+        state.stage === 1
+          ? "正在录制（模拟）"
+          : state.stage === 2
+            ? "待保留地图"
+            : state.stage === 7
+              ? "地图包已生成（模拟）"
+              : "建图预览",
+      );
+  }
+  async function mappingStep(
+    action,
+    data,
+    message,
+    next,
+    method = "POST",
+    path = "/api/action",
+  ) {
+    state.busy = true;
+    state.operation = "map";
+    updateMapping();
+    let failed = "";
+    try {
+      await simulate(action, data, message, method, path);
+      if (["finish", "process", "level", "package"].includes(action))
+        await simulate(
+          null,
+          {},
+          "等待后台任务完成与结果状态…",
+          "GET",
+          "/api/status",
+        );
+      state.stage = next;
+    } catch (error) {
+      failed = error.message;
+      toast(failed);
+    } finally {
+      state.busy = false;
+      state.operation = "";
+      updateMapping();
+      if (failed) setStatus("操作未完成，请重试");
+    }
+  }
+  $("#ground-confirm").onchange = updateMapping;
+  $("#discard-map").onclick = async () => {
+    if (state.busy || state.stopped) return;
+    await mappingStep("discard", {}, "放弃待定地图…", 0);
+  };
+  $("#mapping-action").onclick = async () => {
+    if (state.stopped || state.busy) return;
+    if (state.stage === 0) {
+      clearPreparation();
+      await mappingStep("start", {}, "启动建图服务…", 1);
+      return;
+    }
+    if (state.stage === 1) {
+      await mappingStep("finish", {}, "等待点云写入完成…", 2);
+      return;
+    }
+    if (state.stage === 2) {
+      await mappingStep("keep", {}, "归档本次地图…", 3);
+      return;
+    }
+    if (state.stage === 3) {
+      if (!$("#sample").checkValidity())
+        return toast("采样间距应为 0.01–1 米。");
+      await mappingStep(
+        "process",
+        { file: state.mappingFile, voxel: Number($("#sample").value) },
+        "处理点云，等待新文件…",
+        4,
+      );
+      if (state.stage === 4) {
+        state.mappingFile = "prepared_demo/localization.pcd";
+        state.candidateReady = false;
+      }
+      return;
+    }
+    if (state.stage === 4) {
+      await mappingStep(
+        null,
+        { file: state.mappingFile },
+        "识别当前文件的地面候选…",
+        5,
+        "GET",
+        "/api/ground",
+      );
+      state.candidateReady = state.stage === 5;
+      $("#ground-confirm").checked = false;
+      updateMapping();
+      return;
+    }
+    if (state.stage === 5) {
+      if (!state.candidateReady || !$("#ground-confirm").checked) return;
+      await mappingStep(
+        "level",
+        {
+          file: state.mappingFile,
+          candidate: Number($("#ground-candidate").value),
+        },
+        "等待找平文件…",
+        6,
+      );
+      if (state.stage === 6) {
+        state.mappingFile = "leveled_demo/localization.pcd";
+        state.candidateReady = false;
+      }
+      return;
+    }
+    if (state.stage === 6) {
+      if (
+        !$("#resolution").checkValidity() ||
+        !$("#robot-radius").checkValidity()
+      )
+        return toast("请检查分辨率和车体半径范围。");
+      await mappingStep(
+        "package",
+        {
+          file: state.mappingFile,
+          resolution: Number($("#resolution").value),
+          radius: Number($("#robot-radius").value),
+        },
+        "等待地图包生成与校验…",
+        7,
+      );
+      return;
+    }
+    state.stage = 0;
+    state.candidateReady = false;
+    state.mappingFile = "fastlio_demo/scans.pcd";
+    $("#ground-confirm").checked = false;
+    updateMapping();
+  };
+  $$("[data-close]").forEach(
+    (b) => (b.onclick = () => $("#" + b.dataset.close).close()),
+  );
+  $$("dialog").forEach((d) =>
+    d.addEventListener("click", (event) => {
+      if (event.target !== d) return;
+      const r = d.getBoundingClientRect();
+      if (
+        event.clientX < r.left ||
+        event.clientX > r.right ||
+        event.clientY < r.top ||
+        event.clientY > r.bottom
+      )
+        d.close();
+    }),
+  );
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      setPicking(false);
+      closeLayers();
+    }
+    if (
+      event.code === "Space" &&
+      state.running &&
+      !/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(event.target.tagName) &&
+      !event.target.isContentEditable &&
+      !$("dialog[open]")
+    ) {
+      event.preventDefault();
+      stopNavigation();
+    }
+  });
+  // Stable sample points make the prototype reproducible and lightweight.
+  function addPoints(host, segments, count, fill, opacity) {
+    let html = "";
+    for (let i = 0; i < count; i++) {
+      const s = segments[Math.floor(random() * segments.length)],
+        t = random();
+      const x = s[0] + (s[2] - s[0]) * t + (random() - 0.5) * 7,
+        y = s[1] + (s[3] - s[1]) * t + (random() - 0.5) * 7;
+      html +=
+        '<circle cx="' +
+        x.toFixed(1) +
+        '" cy="' +
+        y.toFixed(1) +
+        '" r="' +
+        (0.4 + random() * 0.8).toFixed(1) +
+        '"/>';
+    }
+    host.setAttribute("fill", fill);
+    host.setAttribute("opacity", opacity);
+    host.innerHTML = html;
+  }
+  addPoints(
+    $("#static-points"),
+    [
+      [135, 180, 795, 180],
+      [795, 180, 795, 595],
+      [795, 595, 567, 595],
+      [492, 595, 135, 595],
+      [135, 595, 135, 180],
+      [375, 180, 375, 325],
+      [615, 180, 615, 325],
+      [135, 375, 285, 375],
+      [335, 375, 505, 375],
+      [555, 375, 715, 375],
+      [135, 415, 285, 415],
+      [335, 415, 505, 415],
+      [555, 415, 715, 415],
+    ],
+    1100,
+    "#aab4c4",
+    ".34",
+  );
+  addPoints(
+    $("#live-points"),
+    [
+      [625, 375, 715, 375],
+      [760, 375, 790, 375],
+      [795, 240, 795, 550],
+      [625, 415, 715, 415],
+      [760, 415, 790, 415],
+    ],
+    220,
+    "#007aff",
+    ".4",
+  );
+  visible("#trail-layer", false);
+  transform();
+  renderNav();
+  setStatus("请先准备定位");
 })();
