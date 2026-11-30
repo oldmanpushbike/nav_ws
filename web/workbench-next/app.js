@@ -302,6 +302,7 @@
       "#route-layer",
       state.pathReady && state.scene === "nav" && !state.stopped,
     );
+    renderLocalizationCard();
     syncFullscreenHud();
     estimate();
   }
@@ -679,6 +680,268 @@
     state.pan = { x: 0, y: 0 };
     transform();
   };
+
+  // ── 定位卡片 ──────────────────────────────────────────
+  // 匹配度与 RMSE 来自后端 localization_status；点位列表来自 /api/poses。
+  // 定位未通过时，目的地整块禁用，避免「没定位就规划」。
+  const locUI = {
+    fitness: $("#loc-fitness"),
+    rmse: $("#loc-rmse"),
+    badge: $("#loc-badge"),
+    startBtn: $("#start-localization"),
+    stopBtn: $("#stop-localization"),
+    poseList: $("#pose-list"),
+    poseAdd: $("#pose-add"),
+    poseHint: $("#pose-hint"),
+    gated: $("#nav-gated"),
+  };
+  let poseCache = [];
+  let poseStale = false;
+
+  function setBadge(text, kind) {
+    locUI.badge.textContent = text;
+    locUI.badge.className = "loc-badge" + (kind ? " " + kind : "");
+  }
+
+  function renderPoseList() {
+    if (!poseCache.length) {
+      locUI.poseList.innerHTML =
+        '<p class="empty-hint">还没有点位。定位合格后可把当前位置存为点位。</p>';
+      return;
+    }
+    locUI.poseList.innerHTML = "";
+    poseCache.forEach((pose) => {
+      const row = document.createElement("div");
+      row.className = "pose-row";
+
+      const main = document.createElement("div");
+      main.className = "pose-main";
+      const name = document.createElement("span");
+      name.className = "pose-name";
+      name.textContent = pose.name;
+
+      if (pose.source === "refined") {
+        const tag = document.createElement("span");
+        tag.className = "pose-tag refined";
+        tag.textContent = "精确";
+        name.appendChild(tag);
+      } else {
+        const tag = document.createElement("span");
+        tag.className = "pose-tag manual";
+        tag.textContent = "待精化";
+        name.appendChild(tag);
+      }
+      if (poseStale) {
+        const tag = document.createElement("span");
+        tag.className = "pose-tag stale";
+        tag.textContent = "地图已更换";
+        name.appendChild(tag);
+      }
+
+      const meta = document.createElement("span");
+      meta.className = "pose-meta";
+      const z = pose.z === null || pose.z === undefined
+        ? "z 待定"
+        : "z " + Number(pose.z).toFixed(2);
+      meta.textContent =
+        `x ${Number(pose.x).toFixed(2)}  y ${Number(pose.y).toFixed(2)}  ${z}`;
+
+      main.append(name, meta);
+      row.appendChild(main);
+
+      const btns = document.createElement("div");
+      btns.className = "pose-btns";
+
+      // 精化：只有定位已确认时才有意义
+      const refine = document.createElement("button");
+      refine.className = "pose-icon-button";
+      refine.title = "用当前定位结果精化该点位";
+      refine.innerHTML = '<svg class="icon"><use href="#cross"/></svg>';
+      refine.disabled = !state.confirmed || poseStale;
+      refine.onclick = (event) => {
+        event.stopPropagation();
+        refinePose(pose);
+      };
+      btns.appendChild(refine);
+
+      const remove = document.createElement("button");
+      remove.className = "pose-icon-button danger";
+      remove.title = "删除该点位";
+      remove.innerHTML = '<svg class="icon"><use href="#trash"/></svg>';
+      remove.onclick = (event) => {
+        event.stopPropagation();
+        removePose(pose);
+      };
+      btns.appendChild(remove);
+
+      row.appendChild(btns);
+      locUI.poseList.appendChild(row);
+    });
+  }
+
+  async function loadPoses() {
+    if (!LIVE || !api) {
+      poseCache = [];
+      poseStale = false;
+      renderPoseList();
+      return;
+    }
+    try {
+      const project = await currentProject();
+      const data = await api.poses(project);
+      poseCache = data.poses || [];
+      poseStale = Boolean(data.stale);
+    } catch (error) {
+      poseCache = [];
+      poseStale = false;
+      locUI.poseHint.textContent = error.message;
+      locUI.poseHint.className = "pose-hint warn";
+    }
+    renderPoseList();
+  }
+
+  async function addPose() {
+    if (!LIVE || !api) return toast("演示模式不保存点位");
+    if (!state.confirmed) return toast("定位合格后才能存点位");
+    const name = window.prompt("给这个点位起个名字", "门厅");
+    if (!name || !name.trim()) return;
+
+    // 用当前机器人在地图上的位置与朝向
+    const project = await currentProject();
+    const pose = {
+      name: name.trim(),
+      x: Number(((state.robot.x - 572) / 34.5).toFixed(3)),
+      y: Number(((348 - state.robot.y) / 34.5).toFixed(3)),
+      yaw: Number($("#start-yaw").value || 0),
+    };
+    try {
+      await api.addPose(project, pose);
+      toast("点位已暂存，建议接着点「精化」写入精确位姿");
+      await loadPoses();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function refinePose(pose) {
+    if (!LIVE || !api) return toast("演示模式不能精化");
+    try {
+      const project = await currentProject();
+      const result = await api.refinePose(project, pose.id);
+      const height = result.radar_height;
+      toast(
+        "点位已精化" +
+          (height ? `，雷达高度记录为 ${Number(height).toFixed(2)} m` : ""),
+      );
+      await loadPoses();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function removePose(pose) {
+    if (!LIVE || !api) return toast("演示模式不能删除");
+    if (!window.confirm(`删除点位「${pose.name}」？`)) return;
+    try {
+      const project = await currentProject();
+      await api.removePose(project, pose.id);
+      await loadPoses();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  /** 根据定位状态刷新卡片、门控与点位可用性。 */
+  function renderLocalizationCard() {
+    const confirmed = state.confirmed;
+    const running = state.localized && !state.busy;
+
+    if (confirmed) {
+      setBadge("已确认", "ok");
+    } else if (state.localized) {
+      setBadge("匹配中", "warn");
+    } else if (state.busy && state.operation === "nav") {
+      setBadge("启动中", "warn");
+    } else {
+      setBadge("未启动", "");
+    }
+
+    locUI.startBtn.hidden = state.localized;
+    locUI.stopBtn.hidden = !state.localized;
+    locUI.startBtn.disabled = state.busy;
+
+    locUI.gated.setAttribute("aria-disabled", confirmed ? "false" : "true");
+    locUI.poseAdd.disabled = !confirmed || state.busy;
+
+    if (!LIVE) {
+      // 演示模式给示意值，只是为了看版式
+      locUI.fitness.textContent = confirmed ? "0.92" : "—";
+      locUI.rmse.textContent = confirmed ? "0.11 m" : "—";
+    }
+
+  }
+
+  /** 用后端返回的定位状态更新匹配度与 RMSE。 */
+  function applyLiveLocalization(localization) {
+    if (!localization) return;
+    const fitness = Number(localization.fitness || 0);
+    const rmse = Number(localization.rmse || 0);
+    locUI.fitness.textContent = fitness ? fitness.toFixed(2) : "—";
+    locUI.fitness.className =
+      "loc-metric strong" + (fitness >= 0.8 ? " good" : fitness > 0 ? " bad" : "");
+    locUI.rmse.textContent = rmse ? rmse.toFixed(2) + " m" : "—";
+  }
+
+  locUI.startBtn.onclick = () => prepareLocalization();
+  locUI.stopBtn.onclick = async () => {
+    if (LIVE && api) {
+      try {
+        await api.stopLocalization();
+      } catch (error) {
+        toast(error.message);
+      }
+    }
+    clearPreparation();
+    setStatus("定位已停止");
+  };
+  locUI.poseAdd.onclick = addPose;
+  $("#pose-refresh").onclick = loadPoses;
+
+  // ── live 模式状态轮询 ─────────────────────────────────
+  // 每秒拉一次 /api/status：更新匹配度、点位可用性、路径就绪。
+  // 只在 live 模式跑，模拟模式靠本地状态驱动即可。
+  let pollTimer = null;
+  async function pollStatus() {
+    if (!LIVE || !api) return;
+    try {
+      const snapshot = await api.status();
+      applyLiveLocalization(snapshot.localization);
+
+      const accepted = Boolean(snapshot.localization && snapshot.localization.accepted);
+      if (accepted && !state.confirmed && !state.busy) {
+        // 后端说定位有效，提示用户可以确认
+        $("#alignment-confirm").checked = false;
+        $("#alignment-start").disabled = false;
+      }
+      const readiness = snapshot.readiness || {};
+      if (!readiness.ready && state.pathReady) {
+        // 后端说路径不再有效（过期或停止），本地同步收回
+        state.pathReady = false;
+        renderNav();
+      }
+      if (accepted !== state.localized && !state.busy) {
+        state.localized = accepted;
+        renderNav();
+      }
+    } catch (error) {
+      setStatus("后端未响应：" + error.message);
+    }
+  }
+  function startPolling() {
+    if (!LIVE || pollTimer) return;
+    pollTimer = setInterval(pollStatus, 1000);
+    pollStatus();
+  }
 
   // ── 地图全屏预览 ──────────────────────────────────────
   // 桌面优先用原生 Fullscreen API；iOS Safari 不支持元素级全屏，
@@ -1167,5 +1430,7 @@
   visible("#trail-layer", false);
   transform();
   renderNav();
-  setStatus("请先准备定位");
+  loadPoses();
+  startPolling();
+  setStatus(LIVE ? "已连接后端，请选择地图后启动定位" : "请先准备定位");
 })();

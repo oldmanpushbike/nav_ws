@@ -1580,3 +1580,220 @@ body.map-fullscreen .map-fullscreen-hud {
     height: 46px;
   }
 }
+
+/* ─── 定位卡片与点位 ──────────────────────────────────────
+   流程固定：选地图 → 定位 → 目的地。
+   定位未通过时，目的地整块置灰且不可交互，避免「没定位就规划」。
+   ──────────────────────────────────────────────────────── */
+.localization-card {
+  padding: 0;
+  overflow: hidden;
+}
+.loc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.loc-metrics {
+  display: flex;
+  gap: 26px;
+}
+.loc-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.loc-metric small {
+  font-size: 11.5px;
+  color: var(--secondary);
+}
+.loc-metric strong {
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.3px;
+  color: var(--text);
+}
+.loc-metric strong.good {
+  color: var(--green);
+}
+.loc-metric strong.bad {
+  color: var(--red);
+}
+.loc-badge {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: #f0f0f3;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+.loc-badge.ok {
+  background: #e8f6ee;
+  color: var(--green);
+}
+.loc-badge.warn {
+  background: #fff4e5;
+  color: #b26a00;
+}
+.loc-badge.bad {
+  background: #ffeceb;
+  color: var(--red);
+}
+.loc-actions {
+  display: flex;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.loc-actions button {
+  flex: 1;
+}
+
+.pose-section {
+  border-top: 1px solid var(--line);
+  padding: 12px 0 4px;
+}
+.pose-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px 8px;
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+.link-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--blue);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.link-button:active {
+  opacity: 0.6;
+}
+.pose-list {
+  padding: 0 16px;
+}
+.pose-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+}
+.pose-row + .pose-row {
+  border-top: 1px solid var(--line);
+}
+.pose-row .pose-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pose-row .pose-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pose-row .pose-meta {
+  font-size: 11.5px;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+.pose-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  margin-left: 6px;
+  vertical-align: 1px;
+}
+.pose-tag.refined {
+  background: #e8f6ee;
+  color: var(--green);
+}
+.pose-tag.manual {
+  background: #fff4e5;
+  color: #b26a00;
+}
+.pose-tag.stale {
+  background: #ffeceb;
+  color: var(--red);
+}
+.pose-row .pose-btns {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.pose-icon-button {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: #f2f2f5;
+  color: #5c6672;
+  cursor: pointer;
+}
+.pose-icon-button:active {
+  background: #e6e6ea;
+}
+.pose-icon-button.danger:active {
+  background: #ffe2e0;
+  color: var(--red);
+}
+.pose-icon-button .icon {
+  width: 15px;
+  height: 15px;
+}
+.pose-icon-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.pose-actions {
+  padding: 8px 16px 0;
+}
+.pose-actions .list-action {
+  width: 100%;
+  justify-content: center;
+}
+.pose-hint {
+  margin: 8px 16px 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--secondary);
+}
+.pose-hint.warn {
+  color: #b26a00;
+}
+.empty-hint {
+  margin: 2px 0 6px;
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+
+/* 目的地：定位合格前不可用 */
+.nav-gated {
+  transition: opacity 0.18s ease;
+}
+.nav-gated[aria-disabled="true"] {
+  opacity: 0.45;
+  pointer-events: none;
+  user-select: none;
+}
+.nav-gated[aria-disabled="true"]::after {
+  content: "先完成定位";
+  display: block;
+  margin: 6px 16px 10px;
+  font-size: 12px;
+  color: var(--secondary);
+}

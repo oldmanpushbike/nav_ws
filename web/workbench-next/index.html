@@ -39,11 +39,23 @@
         <symbol id="chevron" viewBox="0 0 24 24">
           <path d="m9 5 7 7-7 7" />
         </symbol>
+        <symbol id="plus" viewBox="0 0 24 24">
+          <path d="M12 5v14M5 12h14" />
+        </symbol>
+        <symbol id="trash" viewBox="0 0 24 24">
+          <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13M10 11v6M14 11v6" />
+        </symbol>
         <symbol id="expand" viewBox="0 0 24 24">
           <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
         </symbol>
         <symbol id="collapse" viewBox="0 0 24 24">
           <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />
+        </symbol>
+        <symbol id="plus" viewBox="0 0 24 24">
+          <path d="M12 5v14M5 12h14" />
+        </symbol>
+        <symbol id="trash" viewBox="0 0 24 24">
+          <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13M10 11v6M14 11v6" />
         </symbol>
         <symbol id="expand" viewBox="0 0 24 24">
           <path d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6" />
@@ -93,9 +105,56 @@
               ><strong id="current-map">一层门厅</strong></span
             ><svg class="icon" aria-hidden="true"><use href="#chevron" /></svg>
           </button>
-          <div class="ready-label">
-            <i class="status-dot"></i><span id="location-status">尚未定位</span>
+          <!-- ── 步骤 2：定位 ─────────────────────────────────
+               顺序固定：先选地图 → 启动定位 → 看匹配质量 → 合格后才能选目的地。
+               点位属于「定位」环节的分支：从某个已知位置启动，或把当前
+               收敛后的位姿存成新点位。 -->
+          <h2 class="section-heading">定位</h2>
+          <div class="grouped localization-card" id="localization-card">
+            <div class="loc-head">
+              <div class="loc-metrics">
+                <div class="loc-metric">
+                  <small>匹配度</small>
+                  <strong id="loc-fitness">—</strong>
+                </div>
+                <div class="loc-metric">
+                  <small>RMSE</small>
+                  <strong id="loc-rmse">—</strong>
+                </div>
+              </div>
+              <span class="loc-badge" id="loc-badge">未启动</span>
+            </div>
+
+            <div class="loc-actions">
+              <button class="primary" id="start-localization">启动定位</button>
+              <button class="secondary" id="stop-localization" hidden>
+                停止定位
+              </button>
+            </div>
+
+            <!-- 点位：只在定位有效时可用，因为精化必须基于已收敛的位姿 -->
+            <div class="pose-section" id="pose-section">
+              <div class="pose-head">
+                <span>启动点位</span>
+                <button class="link-button" id="pose-refresh" title="刷新点位">
+                  刷新
+                </button>
+              </div>
+              <div class="pose-list" id="pose-list">
+                <p class="empty-hint">还没有点位。定位合格后可把当前位置存为点位。</p>
+              </div>
+              <div class="pose-actions">
+                <button class="list-action" id="pose-add" disabled>
+                  <svg class="icon" aria-hidden="true"><use href="#plus" /></svg>
+                  把当前位置存为点位
+                </button>
+              </div>
+              <p class="pose-hint" id="pose-hint"></p>
+            </div>
           </div>
+
+          <!-- ── 步骤 3：目的地（定位合格后解锁）───────────────── -->
+          <div class="nav-gated" id="nav-gated" aria-disabled="true">
           <h2 class="section-heading">目的地</h2>
           <div
             class="grouped places"
@@ -148,6 +207,7 @@
               </button>
             </div>
             <p class="demo-note">演示模式 · 未连接机器人</p>
+          </div><!-- /nav-gated -->
           </div>
         </section>
         <section class="scene-panel" data-panel="map" hidden>
