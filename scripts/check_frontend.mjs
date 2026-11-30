@@ -63,6 +63,10 @@ function collectImports(src) {
       names.add(part.trim().split(/\s+as\s+/).pop().trim());
     }
   }
+  // 默认导入：import foo from "./bar.js"
+  for (const m of src.matchAll(/import\s+([\w$]+)\s+from\s*["']\.\/([\w.]+)["']/g)) {
+    names.add(m[1]);
+  }
   return names;
 }
 
@@ -82,7 +86,10 @@ function checkImports(file, src) {
         new RegExp(`export\\s+class\\s+${name}\\b`).test(targetSrc) ||
         new RegExp(`export\\s+(?:const|let|var)\\s+${name}\\b`).test(targetSrc) ||
         new RegExp(`export\\s*\\{[^}]*\\b${name}\\b`).test(targetSrc);
-      if (!exported) issues.push(`${file}: ${m[2]} 未导出 ${name}`);
+      const hasDefault = /export\s+default\s+/.test(targetSrc);
+      if (!exported && !(name === "__default__" || hasDefault)) {
+        issues.push(`${file}: ${m[2]} 未导出 ${name}`);
+      }
     }
   }
 }

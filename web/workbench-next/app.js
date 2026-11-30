@@ -6,6 +6,7 @@
  * - 位姿与路径走 rosbridge（rosbridge.js）
  */
 import { MapView3D } from "./map3d.js";
+import workbenchApi from "./api.js";
 import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
 import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
@@ -78,19 +79,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   // ── 真实后端调用 ──────────────────────────────────────
   // 通过 ?live=1 启用；默认仍走模拟，方便没有后端时预览界面。
   // 两者共用同一套流程约束（等状态、不许跳步），只是数据来源不同。
-  let api = window.WorkbenchApi || null;
+  const api = workbenchApi;
 
-  // api.js 若因缓存/网络加载失败，页面其余功能仍应可用，
-  // 不能因为一个模块缺失就让所有按钮都失去响应。
   function requireApi() {
-    if (!api) {
-      api = window.WorkbenchApi || null;
-      if (!api) throw new Error("api.js 未加载，无法连接后端；请刷新页面");
-    }
     return api;
-  }
-  if (!api) {
-    console.warn("api.js 未就绪，将只能使用模拟模式");
   }
 
   /** 取当前选中的项目名（后端只认目录名）。 */

@@ -129,6 +129,7 @@ function loadModule(name) {
   let code = readFileSync(`web/workbench-next/${name}`, "utf8");
   // 去掉 import 语句，依赖已手动注入到作用域
   code = code.replace(/^import\s+.*?;$/gm, "");
+  code = code.replace(/^export\s+default\s+/gm, "const __default__ = ");
   code = code.replace(/^export\s+/gm, "");
   // 提供模块间依赖
   const prelude = `
@@ -152,6 +153,18 @@ class StubMapView {
   setScanCloud() {} setLayerPoints() {} setRobotPose() {} setPath() {}
   setGroupVisible() {} setPicking() {} resetView() {} topView() {} zoom() {} dispose() {}
 }
+const StubApi = {
+  status: async () => ({
+    ok: true, mode: "idle",
+    localization: { accepted: false, fitness: 0 },
+    readiness: { ready: false, reasons: [] },
+  }),
+  projects: async () => ({ ok: true, projects: [] }),
+  poses: async () => ({ ok: true, poses: [], stale: false }),
+  layers: async () => ({ ok: true, layers: {} }),
+  action: async () => ({ ok: true }),
+};
+
 class StubRosBridge {
   constructor() {}
   connect() {} disconnect() {} subscribe() {}
@@ -170,11 +183,11 @@ try {
   let app = readFileSync("web/workbench-next/app.js", "utf8");
   app = app.replace(/^import\s+[\s\S]*?;$/gm, "");
   app = app.replace(/^export\s+/gm, "");
-  new Function("window", "document", "console", "Option",
+  new Function("window", "document", "console", "Option", "workbenchApi",
     "MapView3D", "RosBridge", "defaultRosbridgeUrl",
     "poseToMatrix", "multiplyMatrix", "transformPoints",
     app)(
-    window, document, console, window.Option,
+    window, document, console, window.Option, StubApi,
     StubMapView, StubRosBridge, () => "ws://127.0.0.1:9090",
     () => new Array(16).fill(0), (a) => a, (p) => p,
   );
