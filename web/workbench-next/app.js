@@ -1,18 +1,28 @@
-/* Interface-contract prototype. Requests are simulated and never sent to ROS. */
+/* Go2-W 工作台前端。
+ *
+ * 数据来源全部是真实后端与 ROS：
+ * - 业务流程走 /api/action（api.js）
+ * - 3D 渲染走 map3d.js，数据来自 /cloud_registered 与项目 PCD
+ * - 位姿与路径走 rosbridge（rosbridge.js）
+ */
+import { MapView3D } from "./map3d.js";
+import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
+
 (() => {
   "use strict";
   const $ = (s) => document.querySelector(s),
     $$ = (s) => [...document.querySelectorAll(s)];
-  const visible = (s, on) => $(s).toggleAttribute("hidden", !on);
-  const goals = {
-    meeting: { name: "会议室", x: 310, y: 307 },
-    desk: { name: "工位 A", x: 530, y: 443 },
-    entrance: { name: "门厅入口", x: 737, y: 450 },
+  const visible = (s, on) => {
+    const element = $(s);
+    if (element) element.toggleAttribute("hidden", !on);
   };
+
+  /** 目的地：由点位列表动态生成，不再是写死的三个坐标。 */
+  const goals = {};
   const state = {
     scene: "nav",
-    goal: "meeting",
-    robot: { x: 680, y: 395 },
+    goal: "",
+    robot: { x: 0, y: 0, z: 0, yaw: 0 },
     route: [],
     distance: 0,
     progress: 0,
@@ -29,8 +39,6 @@
     backend: "open3d",
     controllerMode: "unified",
     picking: false,
-    zoom: 1,
-    pan: { x: 0, y: 0 },
     frame: 0,
     last: 0,
     view: "cloud",
@@ -38,7 +46,7 @@
     nameMode: "pose",
     mapName: "一层门厅",
     projectName: "",
-    mappingFile: "fastlio_demo/scans.pcd",
+    mappingFile: "",
     candidateReady: false,
   };
   let pointer = null,
@@ -184,7 +192,7 @@
         $$("#project-list [data-project]").forEach((p) => {
           p.querySelector(".project-check").hidden = p !== button;
         });
-        showRobot(680, 395);
+        // 机器人位置由 rosbridge 提供，不再写死
         $("#project-dialog").close();
         renderNav();
         loadPoses();
@@ -222,6 +230,14 @@
           poseId: data.pose_id,
           manualPose: data.manual_pose,
         });
+      case "initialpose":
+        return client.action("initialpose", {
+          project: await currentProject(),
+          ...data,
+        });
+      case "start_nav":
+        return client.startNav(await currentProject(),
+                               data.controller_mode || "unified");
       case "nav_goal":
         return client.navGoal(data);
       case "nav_execute":
@@ -254,60 +270,151 @@
     }
   }
 
-  // These demo pixel coordinates are never suitable for real robot commands.
-  function mapPose(p) {
-    return {
-      x: Number(((p.x - 572) / 34.5).toFixed(3)),
-      y: Number(((348 - p.y) / 34.5).toFixed(3)),
-      z: 0,
-      yaw: Number($("#goal-yaw").value),
-    };
+  // ── 3D 视图 ──────────────────────────────────────────
+  let view3d = null;
+  let rosbridge = null;
+
+  function initView3D() {
+    const host = $("#map3d");
+    if (!host || view3d) return;
+    view3d = new MapView3D(host, {
+      onPick: (point) => handleMapPick(point),
+    });
   }
-  function selectedFile() {
-    return (
-      "bundle_demo_" +
-      (state.mapName === "三层走廊"
-        ? "corridor"
-        : state.mapName === "实验室"
-          ? "lab"
-          : "hall") +
-      "/localization.pcd"
+
+  /** 连接 rosbridge，订阅渲染所需的话题。 */
+  function initRosbridge() {
+    rosbridge = new RosBridge({
+      url: defaultRosbridgeUrl(),
+      onEvent: handleRosEvent,
+    });
+    rosbridge.connect();
+
+    rosbridge.subscribe("/cloud_registered", "sensor_msgs/PointCloud2");
+    rosbridge.subscribe("/planned_path", "nav_msgs/Path");
+    rosbridge.subscribe("/Odometry", "nav_msgs/Odometry");
+    rosbridge.subscribe("/map_to_odom", "nav_msgs/Odometry");
+  }
+
+  function handleRosEvent(kind, payload) {
+    if (kind === "connected") {
+      setStatus("已连接 rosbridge");
+      return;
+    }
+    if (kind === "disconnected") {
+      setStatus("rosbridge 已断开，正在重连…");
+      return;
+    }
+    if (kind === "error") {
+      setStatus("rosbridge：" + (payload.message || "连接失败"));
+      return;
+    }
+    if (kind === "cloud" && payload.parsed && view3d) {
+      // 扫描是 camera_init 系，与 map 系差一个 T_map_odom；
+      // 定位未确认前先不叠加，避免看起来「错位」。
+      if (state.confirmed) view3d.setScanCloud(payload.parsed);
+      return;
+    }
+    if (kind !== "message") return;
+
+    const { topic, message } = payload;
+    if (topic === "/planned_path") {
+      const points = (message.poses || []).map((p) => [
+        p.pose.position.x,
+        p.pose.position.y,
+        p.pose.position.z,
+      ]);
+      state.route = points;
+      if (view3d) view3d.setPath(points);
+      if (points.length) {
+        state.pathReady = true;
+        state.distance = pathLength(points);
+        renderNav();
+      }
+      return;
+    }
+    if (topic === "/map_to_odom" || topic === "/Odometry") {
+      // 机器人在地图上的位置需要 map_to_odom 与 Odometry 复合；
+      // 这里只记录 Odometry，等定位确认后再显示。
+      if (topic === "/Odometry" && state.confirmed) {
+        const pose = message.pose.pose;
+        const yaw = quatToYaw(pose.orientation);
+        updateRobotDisplay(pose.position.x, pose.position.y, pose.position.z, yaw);
+      }
+    }
+  }
+
+  function quatToYaw(q) {
+    return Math.atan2(
+      2 * (q.w * q.z + q.x * q.y),
+      1 - 2 * (q.y * q.y + q.z * q.z),
     );
   }
-  function stopAnimation() {
-    cancelAnimationFrame(state.frame);
-    state.running = false;
-    state.last = 0;
+
+  function pathLength(points) {
+    let total = 0;
+    for (let i = 1; i < points.length; i++) {
+      total += Math.hypot(
+        points[i][0] - points[i - 1][0],
+        points[i][1] - points[i - 1][1],
+      );
+    }
+    return total;
   }
-  function showRobot(x, y) {
-    state.robot = { x, y };
-    $("#robot-marker").setAttribute(
-      "transform",
-      "translate(" + x + " " + y + ")",
-    );
+
+  /** 加载项目静态地图到 3D 视图。 */
+  async function loadStaticMap() {
+    if (!LIVE || !api || !view3d) return;
+    try {
+      const project = await currentProject();
+      const parsed = await RosBridge.fetchPcd(
+        `/api/map.pcd?project=${encodeURIComponent(project)}`,
+      );
+      view3d.setStaticCloud(parsed);
+      view3d.resetView();
+      toast(`已加载地图：${parsed.count.toLocaleString()} 点`);
+    } catch (error) {
+      toast("加载地图失败：" + error.message);
+    }
   }
+
+  function updateRobotDisplay(x, y, z, yaw) {
+    showRobot(x, y, z, yaw);
+  }
+
+  /** 用户在地图上点击：坐标为 map 系米制。 */
+  function handleMapPick(point) {
+    if (!state.picking) return;
+    setPicking(false);
+    state.goalPoint = { x: point.x, y: point.y, z: 0 };
+    state.goal = "picked";
+    goals.picked = { name: "地图选点", ...state.goalPoint };
+    $("#goal-x").value = point.x.toFixed(2);
+    $("#goal-y").value = point.y.toFixed(2);
+    renderNav();
+    toast(`已选 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})`);
+  }
+
   function setPicking(on) {
     state.picking = on;
-    $("#viewport").classList.toggle("picking", on);
+    if (view3d) view3d.setPicking(on);
     visible("#pick-notice", on);
   }
-  function transform() {
-    $("#map-transform").setAttribute(
-      "transform",
-      "translate(" +
-        (500 + state.pan.x) +
-        " " +
-        (370 + state.pan.y) +
-        ") scale(" +
-        state.zoom * 1.12 +
-        ") translate(-465 -385)",
-    );
-    $(".scale i").style.width = 52 * state.zoom + "px";
+
+  function showRobot(x, y, z = 0, yaw = 0) {
+    state.robot = { x, y, z, yaw };
+    if (view3d) view3d.setRobotPose(x, y, z, yaw);
   }
-  function zoom(delta) {
-    state.zoom = Math.min(3, Math.max(0.55, state.zoom + delta));
-    transform();
+
+  function mapPose(p) {
+    return {
+      x: Number(p.x),
+      y: Number(p.y),
+      z: Number(p.z || 0),
+      yaw: Number($("#goal-yaw").value || 0),
+    };
   }
+
   function length(points) {
     return points
       .slice(1)
@@ -316,117 +423,7 @@
         0,
       );
   }
-  function buildRoute() {
-    const p = state.robot,
-      g = goals[state.goal];
-    return Math.hypot(p.x - g.x, p.y - g.y) < 0.1
-      ? [
-          [p.x, p.y],
-          [g.x, g.y],
-        ]
-      : [
-          [p.x, p.y],
-          [p.x, 395],
-          [g.x, 395],
-          [g.x, g.y],
-        ];
-  }
-  function pointAt(ratio) {
-    let remaining = length(state.route) * ratio;
-    for (let i = 1; i < state.route.length; i++) {
-      const a = state.route[i - 1],
-        b = state.route[i],
-        d = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      if (d > 0 && remaining <= d)
-        return {
-          x: a[0] + ((b[0] - a[0]) * remaining) / d,
-          y: a[1] + ((b[1] - a[1]) * remaining) / d,
-        };
-      remaining -= d;
-    }
-    const p = state.route.at(-1);
-    return { x: p[0], y: p[1] };
-  }
-  function estimate() {
-    if (!state.pathReady) {
-      $("#trip-distance").textContent = "尚未规划";
-      $("#trip-time").textContent = "";
-      return;
-    }
-    const seconds = Math.ceil(state.distance / Number($("#speed").value));
-    $("#trip-distance").textContent = state.distance.toFixed(1) + " 米";
-    $("#trip-time").textContent =
-      seconds >= 60
-        ? "约 " + Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒"
-        : "约 " + seconds + " 秒";
-  }
-  /** 安全设置元素文本，元素不存在时跳过而不是抛错。 */
-  function setText(selector, value) {
-    const element = $(selector);
-    if (element) element.textContent = value;
-    return element;
-  }
 
-  function renderNav() {
-    $("#avoidance").disabled = state.localized || state.busy;
-    $("#localization-backend").disabled = state.localized || state.busy;
-    $("#start-pose").disabled =
-      state.backend !== "python" || state.localized || state.busy;
-    $("#start-yaw").disabled =
-      state.backend !== "python" || state.localized || state.busy;
-    $("#goal-yaw").disabled = state.running || state.busy;
-    $("#save-pose").disabled = !state.confirmed || state.busy;
-    $("#navigate").textContent = state.busy
-      ? "请稍候…"
-      : state.running
-        ? "停止导航"
-        : state.phase === "arrived"
-          ? "已到达"
-          : !state.localized
-            ? "准备定位"
-            : !state.prepared
-              ? "确认定位"
-              : !state.pathReady
-                ? "规划路径"
-                : "开始导航";
-    $("#navigate").disabled =
-      state.stopped || state.busy || state.phase === "arrived";
-    visible(
-      "#end-navigation",
-      state.localized && !state.running && !state.busy,
-    );
-    setText("#end-navigation", "结束定位");
-    // 定位状态由定位卡片的徽标显示，这里不再重复
-    visible(
-      "#route-layer",
-      state.pathReady && state.scene === "nav" && !state.stopped,
-    );
-    renderLocalizationCard();
-    syncFullscreenHud();
-    estimate();
-  }
-
-  // 全屏浮层：不额外请求，复用当前状态
-  function syncFullscreenHud() {
-    const localization = $("#hud-localization");
-    const path = $("#hud-path");
-    if (localization) {
-      localization.textContent = state.confirmed
-        ? "已确认"
-        : state.localized
-          ? "待确认"
-          : "未通过";
-    }
-    if (path) {
-      path.textContent = state.stopped
-        ? "已停止"
-        : state.running
-          ? "跟踪中"
-          : state.pathReady
-            ? "已规划"
-            : "无";
-    }
-  }
   function clearPreparation() {
     state.epoch++;
     stopAnimation();
@@ -474,11 +471,12 @@
       } else {
         await call(null, {}, "等待实时里程计和匹配结果…", "GET", "/api/status");
       }
-      if (state.backend === "python") {
+      if (state.backend === "python" || mode === "manual") {
+        // 手动方式或 python 后端需要显式提交初值
         const p = goals[$("#start-pose").value] || { x: 680, y: 395 };
-        await simulate(
+        await call(
           "initialpose",
-          { ...mapPose(p), yaw: Number($("#start-yaw").value) },
+          { manual_pose: { ...mapPose(p), yaw: Number($("#start-yaw").value) } },
           "提交初值，等待重新匹配…",
         );
         showRobot(p.x, p.y);
@@ -514,20 +512,9 @@
       } else {
         await call(null, {}, "等待规划器返回路径…", "GET", "/api/status");
       }
-      state.route = buildRoute();
-      state.distance = length(state.route) / 34.5;
+      // 路径由 rosbridge 的 /planned_path 推送到 3D 视图，
+      // 这里只等状态确认，不再本地画线。
       state.progress = 0;
-      const d = state.route
-        .map((p, i) => (i ? "L" : "M") + p.join(" "))
-        .join(" ");
-      $("#route-path").setAttribute("d", d);
-      $("#route-halo").setAttribute("d", d);
-      const g = goals[state.goal];
-      $("#goal-marker").setAttribute(
-        "transform",
-        "translate(" + g.x + " " + g.y + ")",
-      );
-      $("#goal-marker-label").textContent = g.name;
       state.pathReady = true;
       setStatus("路径已就绪，请确认后执行");
     } catch (error) {
@@ -631,7 +618,7 @@
       state.controllerMode = $("#avoidance").checked
         ? "unified_scan"
         : "unified";
-      await simulate(
+      await call(
         "start_nav",
         { controller_mode: state.controllerMode },
         "启动导航服务，保持指令桥禁用…",
@@ -736,61 +723,10 @@
     setPicking(true);
   };
   $("#cancel-pick").onclick = () => setPicking(false);
-  function svgPoint(event) {
-    return new DOMPoint(event.clientX, event.clientY).matrixTransform(
-      $("#map-svg").getScreenCTM().inverse(),
-    );
-  }
-  $("#map-svg").addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || state.stopped) return;
-    if (state.picking) {
-      const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(
-        $("#map-transform").getScreenCTM().inverse(),
-      );
-      if (p.x < 140 || p.x > 790 || p.y < 185 || p.y > 590)
-        return toast("请在地图范围内选点。");
-      goals.manual = { name: "自选位置", x: p.x, y: p.y };
-      selectGoal("manual", null);
-      return;
-    }
-    pointer = {
-      id: event.pointerId,
-      start: svgPoint(event),
-      pan: { ...state.pan },
-    };
-    $("#map-svg").setPointerCapture(event.pointerId);
-    $("#viewport").classList.add("dragging");
-  });
-  $("#map-svg").addEventListener("pointermove", (event) => {
-    if (!pointer || pointer.id !== event.pointerId) return;
-    const p = svgPoint(event);
-    state.pan = {
-      x: pointer.pan.x + p.x - pointer.start.x,
-      y: pointer.pan.y + p.y - pointer.start.y,
-    };
-    transform();
-  });
-  function endDrag() {
-    pointer = null;
-    $("#viewport").classList.remove("dragging");
-  }
-  $("#map-svg").addEventListener("pointerup", endDrag);
-  $("#map-svg").addEventListener("pointercancel", endDrag);
-  $("#map-svg").addEventListener(
-    "wheel",
-    (event) => {
-      event.preventDefault();
-      zoom(event.deltaY > 0 ? -0.08 : 0.08);
-    },
-    { passive: false },
-  );
-  $("#zoom-in").onclick = () => zoom(0.15);
-  $("#zoom-out").onclick = () => zoom(-0.15);
-  $("#reset-view").onclick = () => {
-    state.zoom = 1;
-    state.pan = { x: 0, y: 0 };
-    transform();
-  };
+  // 视角控制交给 3D 视图（OrbitControls）
+  $("#zoom-in").onclick = () => view3d && view3d.zoom(1);
+  $("#zoom-out").onclick = () => view3d && view3d.zoom(-1);
+  $("#reset-view").onclick = () => view3d && view3d.resetView();
 
   // ── 定位卡片 ──────────────────────────────────────────
   // 匹配度与 RMSE 来自后端 localization_status；点位列表来自 /api/poses。
@@ -812,6 +748,51 @@
   function setBadge(text, kind) {
     locUI.badge.textContent = text;
     locUI.badge.className = "loc-badge" + (kind ? " " + kind : "");
+  }
+
+  /** 目的地列表：由点位生成，点位即目的地。 */
+  function renderGoalList() {
+    const host = $("#places");
+    if (!host) return;
+    const pickButton = $("#pick-goal");
+    // 清掉旧的点位按钮，保留「在地图上选点」
+    [...host.querySelectorAll("[data-goal]")].forEach((b) => b.remove());
+    const empty = $("#places-empty");
+
+    if (!poseCache.length) {
+      if (empty) empty.hidden = false;
+    } else {
+      if (empty) empty.hidden = true;
+      poseCache.forEach((pose) => {
+        goals[pose.id] = { name: pose.name, x: pose.x, y: pose.y, z: pose.z || 0 };
+        const button = document.createElement("button");
+        button.className = "place";
+        button.dataset.goal = pose.id;
+        button.setAttribute("aria-pressed", String(state.goal === pose.id));
+
+        const content = document.createElement("span");
+        content.className = "row-content";
+        const strong = document.createElement("strong");
+        strong.textContent = pose.name;
+        const small = document.createElement("small");
+        small.textContent =
+          `x ${Number(pose.x).toFixed(2)}  y ${Number(pose.y).toFixed(2)}`;
+        content.append(strong, small);
+
+        const check = document.createElement("span");
+        check.className = "selection-check";
+        check.textContent = "✓";
+
+        button.append(content, check);
+        button.onclick = () => selectGoal(pose.id, button);
+        host.insertBefore(button, pickButton);
+      });
+    }
+
+    // 「地图选点」本身也是一个可选目的地
+    if (state.goal === "picked" && state.goalPoint) {
+      goals.picked = { name: "地图选点", ...state.goalPoint };
+    }
   }
 
   function renderPoseList() {
@@ -910,6 +891,7 @@
     }
     renderPoseList();
     fillStartPoseOptions();
+    renderGoalList();
   }
 
   async function addPose() {
@@ -985,11 +967,6 @@
     locUI.gated.setAttribute("aria-disabled", confirmed ? "false" : "true");
     locUI.poseAdd.disabled = !confirmed || state.busy;
 
-    if (!LIVE) {
-      // 演示模式给示意值，只是为了看版式
-      locUI.fitness.textContent = confirmed ? "0.92" : "—";
-      locUI.rmse.textContent = confirmed ? "0.11 m" : "—";
-    }
 
   }
 
@@ -1171,7 +1148,6 @@
   $("#show-scan").onchange = () =>
     visible("#live-points", $("#show-scan").checked);
   $("#show-trail").onchange = () =>
-    visible("#trail-layer", $("#show-trail").checked);
   $("#overlay-grid").onchange = updateView;
   function closeLayers() {
     visible("#layers-popover", false);
@@ -1478,10 +1454,7 @@
         "处理点云，等待新文件…",
         4,
       );
-      if (state.stage === 4) {
-        state.mappingFile = "prepared_demo/localization.pcd";
-        state.candidateReady = false;
-      }
+      state.candidateReady = false;
       return;
     }
     if (state.stage === 4) {
@@ -1513,10 +1486,7 @@
         "等待找平文件…",
         6,
       );
-      if (state.stage === 6) {
-        state.mappingFile = "leveled_demo/localization.pcd";
-        state.candidateReady = false;
-      }
+      state.candidateReady = false;
       return;
     }
     if (state.stage === 6) {
@@ -1539,7 +1509,7 @@
     }
     state.stage = 0;
     state.candidateReady = false;
-    state.mappingFile = "fastlio_demo/scans.pcd";
+    state.mappingFile = "";
     $("#ground-confirm").checked = false;
     updateMapping();
   };
@@ -1588,66 +1558,15 @@
     setStatus("操作失败：" + message);
   });
 
-  // Stable sample points make the prototype reproducible and lightweight.
-  function addPoints(host, segments, count, fill, opacity) {
-    let html = "";
-    for (let i = 0; i < count; i++) {
-      const s = segments[Math.floor(random() * segments.length)],
-        t = random();
-      const x = s[0] + (s[2] - s[0]) * t + (random() - 0.5) * 7,
-        y = s[1] + (s[3] - s[1]) * t + (random() - 0.5) * 7;
-      html +=
-        '<circle cx="' +
-        x.toFixed(1) +
-        '" cy="' +
-        y.toFixed(1) +
-        '" r="' +
-        (0.4 + random() * 0.8).toFixed(1) +
-        '"/>';
-    }
-    host.setAttribute("fill", fill);
-    host.setAttribute("opacity", opacity);
-    host.innerHTML = html;
-  }
-  addPoints(
-    $("#static-points"),
-    [
-      [135, 180, 795, 180],
-      [795, 180, 795, 595],
-      [795, 595, 567, 595],
-      [492, 595, 135, 595],
-      [135, 595, 135, 180],
-      [375, 180, 375, 325],
-      [615, 180, 615, 325],
-      [135, 375, 285, 375],
-      [335, 375, 505, 375],
-      [555, 375, 715, 375],
-      [135, 415, 285, 415],
-      [335, 415, 505, 415],
-      [555, 415, 715, 415],
-    ],
-    1100,
-    "#aab4c4",
-    ".34",
-  );
-  addPoints(
-    $("#live-points"),
-    [
-      [625, 375, 715, 375],
-      [760, 375, 790, 375],
-      [795, 240, 795, 550],
-      [625, 415, 715, 415],
-      [760, 415, 790, 415],
-    ],
-    220,
-    "#007aff",
-    ".4",
-  );
-  visible("#trail-layer", false);
-  transform();
+  // ── 启动 ──────────────────────────────────────────────
+  initView3D();
+  initRosbridge();
   renderNav();
-  loadPoses();
-  refreshProjects().then(renderProjectList);
+  refreshProjects().then(async () => {
+    renderProjectList();
+    await loadPoses();
+    await loadStaticMap();
+  });
   startPolling();
-  setStatus(LIVE ? "已连接后端，请选择地图后启动定位" : "请先准备定位");
+  setStatus("正在连接后端与 rosbridge…");
 })();

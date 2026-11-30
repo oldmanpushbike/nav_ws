@@ -96,6 +96,10 @@ class WorkbenchServer:
         if path.startswith("/api/projects/"):
             name = path[len("/api/projects/"):].strip("/")
             return self.api.project_detail(name)
+        if path in ("/api/map.pcd", "/api/map.pcd/"):
+            # 供前端 3D 视图读取静态地图，避免 385k 点走 rosbridge
+            project_name = (query.get("project") or [""])[0]
+            return self._serve_map_pcd(project_name)
         if path in ("/api/poses", "/api/poses/"):
             project = (query.get("project") or [""])[0]
             return self.api.poses_list(project)
@@ -116,6 +120,17 @@ class WorkbenchServer:
         if not action:
             return Response(400, {"ok": False, "error": "缺少 action"})
         return self.api.dispatch(action, data)
+
+
+    def _serve_map_pcd(self, project_name: str) -> Response:
+        try:
+            project = self.api.projects.get(project_name)
+        except KeyError:
+            return Response.missing("项目")
+        pcd = project.localization_pcd()
+        if pcd is None or not pcd.is_file():
+            return Response.missing("地图文件")
+        return Response.file(pcd)
 
 
 def _make_handler(server: WorkbenchServer):
@@ -144,7 +159,7 @@ def _make_handler(server: WorkbenchServer):
         def _send(self, response: Response) -> None:
             body = response.body()
             self.send_response(response.status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", response.content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()

@@ -26,6 +26,9 @@ from ..tasks.preprocess import PackageTask, PreprocessTask
 class Response:
     status: int
     payload: dict
+    #: 非空时直接作为响应体返回，用于 PCD 这类二进制内容
+    binary: bytes | None = None
+    content_type: str = "application/json; charset=utf-8"
 
     @classmethod
     def ok(cls, **payload: Any) -> Response:
@@ -43,7 +46,17 @@ class Response:
     def server_error(cls, message: str) -> Response:
         return cls(500, {"ok": False, "error": message})
 
+    @classmethod
+    def file(cls, path, content_type: str = "application/octet-stream") -> Response:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return cls(500, {"ok": False, "error": f"读取文件失败: {exc}"})
+        return cls(200, {}, binary=data, content_type=content_type)
+
     def body(self) -> bytes:
+        if self.binary is not None:
+            return self.binary
         return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
 
 
@@ -102,6 +115,7 @@ class Api:
             "level": self._level,
             "package": self._package,
             "localize": self._localize_start,
+            "initialpose": self._initial_pose,
             "stop_localization": self._localize_stop,
             "poses_list": lambda d: self.poses_list(str(d.get("project", ""))),
             "pose_add": self._pose_add,
@@ -264,6 +278,38 @@ class Api:
             initial_pose=initial,
             ground_sampler=sampler,
         ))
+
+    def _initial_pose(self, data: dict) -> Response:
+        """手动提交初始位姿。
+
+        两条路径：
+        - 给了 manual_pose：启动时已作为 init_* 参数传给定位节点，这里
+          再发一次 /initialpose，等价于让后端重新对齐。
+        - 只给坐标：直接发布，适合 python 后端。
+        """
+        project = self._project_of(data)
+        pose = data.get("manual_pose") or data
+        try:
+            x = _number(pose, "x")
+            y = _number(pose, "y")
+            yaw = _number(pose, "yaw", 0.0)
+        except ValueError as exc:
+            return Response.bad(str(exc))
+
+        z_value = pose.get("z")
+        if z_value is None:
+            sampler = self._sampler(project)
+            z_value = (sampler.resolve_z(x, y, project.radar_height)
+                       if sampler else project.radar_height)
+
+        published = self.context.publish_initial_pose(
+            x, y, float(z_value), yaw)
+        if not published:
+            return Response.bad("初始位姿发布失败，请检查 ROS 连接")
+        return Response.ok(
+            message="初始位姿已提交",
+            pose=dict(x=x, y=y, z=float(z_value), yaw=yaw),
+        )
 
     def _localize_stop(self, data: dict) -> Response:
         return _from_task(self.localize.stop())

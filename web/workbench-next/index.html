@@ -175,34 +175,13 @@
             role="group"
             aria-label="选择目的地"
           >
-            <button
-              class="place selected"
-              data-goal="meeting"
-              aria-pressed="true"
-            >
-              <span class="destination-icon"
-                ><svg class="icon" aria-hidden="true">
-                  <use href="#grid" /></svg></span
-              ><span class="row-content"
-                ><strong>会议室</strong><small>一层西侧</small></span
-              ><span class="selection-check" aria-hidden="true">✓</span>
-            </button>
-            <button class="place" data-goal="desk" aria-pressed="false">
-              <span class="destination-icon"
-                ><svg class="icon" aria-hidden="true">
-                  <use href="#map" /></svg></span
-              ><span class="row-content"
-                ><strong>工位 A</strong><small>开放办公区</small></span
-              ><span class="selection-check" aria-hidden="true">✓</span>
-            </button>
-            <button class="place" data-goal="entrance" aria-pressed="false">
-              <span class="destination-icon"
-                ><svg class="icon" aria-hidden="true">
-                  <use href="#route" /></svg></span
-              ><span class="row-content"
-                ><strong>门厅入口</strong><small>返回起始点</small></span
-              ><span class="selection-check" aria-hidden="true">✓</span>
-            </button>
+            <!-- 地图选点后的坐标（隐藏，供计划逻辑读取） -->
+            <input type="hidden" id="goal-x" value="0" />
+            <input type="hidden" id="goal-y" value="0" />
+            <!-- 目的地由点位列表动态生成 -->
+            <p class="empty-hint" id="places-empty">
+              还没有点位。可在「定位」卡片里把常用位置存为点位。
+            </p>
             <button class="list-action" id="pick-goal">
               <svg class="icon" aria-hidden="true"><use href="#cross" /></svg
               >在地图上选点
@@ -281,162 +260,8 @@
           tabindex="0"
           aria-label="地图，可拖动平移、滚轮缩放"
         >
-          <svg
-            id="map-svg"
-            viewBox="0 0 1000 740"
-            preserveAspectRatio="xMidYMid meet"
-            role="img"
-            aria-label="门厅平面地图，包含会议室、工位与机器人路线"
-          >
-            <defs>
-              <pattern
-                id="canvas-grid"
-                width="32"
-                height="32"
-                patternUnits="userSpaceOnUse"
-              >
-                <path
-                  d="M32 0H0v32"
-                  fill="none"
-                  stroke="#dfe4df"
-                  stroke-width=".6"
-                />
-              </pattern>
-              <pattern
-                id="cell-pattern"
-                width="14"
-                height="14"
-                patternUnits="userSpaceOnUse"
-              >
-                <rect
-                  x="1"
-                  y="1"
-                  width="12"
-                  height="12"
-                  rx="1"
-                  fill="#88a08d"
-                  opacity=".22"
-                />
-              </pattern>
-            </defs>
-            <rect width="1000" height="740" fill="url(#canvas-grid)" />
-            <g id="map-transform">
-              <g id="building">
-                <path class="floor-shadow" d="M135 190H805V605H135Z" />
-                <path class="floor-fill" d="M135 180H795V595H135Z" />
-                <g class="room-fills">
-                  <path d="M140 185H365V365H140Z" />
-                  <path d="M385 185H605V365H385Z" />
-                  <path d="M625 185H790V365H625Z" />
-                  <path d="M140 425H365V590H140Z" />
-                  <path d="M385 425H605V590H385Z" />
-                  <path d="M625 425H790V590H625Z" />
-                </g>
-                <g id="grid-layer" hidden>
-                  <rect
-                    x="140"
-                    y="185"
-                    width="650"
-                    height="405"
-                    fill="url(#cell-pattern)"
-                  />
-                  <g id="risk-cells" />
-                </g>
-                <g class="furniture">
-                  <rect x="177" y="224" width="118" height="65" rx="7" />
-                  <path
-                    d="M193 215h25m25 0h25m-75 83h25m25 0h25M166 241v30m139-30v30"
-                  />
-                  <rect x="435" y="225" width="100" height="48" rx="4" />
-                  <rect x="435" y="300" width="100" height="26" rx="3" />
-                  <path d="M450 215h23m20 0h23m-66 69h23m20 0h23" />
-                  <rect x="676" y="225" width="72" height="65" rx="5" />
-                  <path d="M688 213h18m13 0h18M688 302h18m13 0h18" />
-                  <rect x="179" y="465" width="52" height="77" rx="4" />
-                  <rect x="272" y="465" width="52" height="77" rx="4" />
-                  <path d="M187 454h36m57 0h36" />
-                  <rect x="436" y="469" width="104" height="60" rx="4" />
-                  <path d="M445 458h25m29 0h25m-79 82h25m29 0h25" />
-                  <rect x="682" y="480" width="65" height="28" rx="6" />
-                </g>
-                <g class="walls">
-                  <path
-                    d="M135 180H795V595H567m-75 0H135V180M375 180V325m0 40v100m0 40v90M615 180V325m0 40v100m0 40v90M135 375h150m50 0h170m50 0h160m45 0h35M135 415h150m50 0h170m50 0h160m45 0h35"
-                  />
-                </g>
-                <g class="doors">
-                  <path
-                    d="M375 325h-40a40 40 0 0 1 40 40m240-40h-40a40 40 0 0 1 40 40M285 375v-40a40 40 0 0 1 50 40M505 415v40a40 40 0 0 0 50-40M492 595v-75a75 75 0 0 1 75 75"
-                  />
-                </g>
-                <g id="cloud-layer">
-                  <g id="static-points" />
-                  <g id="live-points" />
-                </g>
-                <g class="room-labels">
-                  <text x="245" y="332">会议室</text>
-                  <text x="490" y="352">讨论室</text>
-                  <text x="710" y="333">休息区</text>
-                  <text x="250" y="568">开放办公区</text>
-                  <text x="490" y="567">工位 A</text>
-                  <text x="711" y="550">门厅</text>
-                </g>
-                <g class="dimensions">
-                  <path
-                    d="M135 144v-12m660 12v-12M135 138H420m90 0h285M100 180H88m12 415H88m6-415v180m0 55v180"
-                  />
-                  <text x="465" y="143">19.10 m</text>
-                  <text x="99" y="390" transform="rotate(-90 99 390)">
-                    12.40 m
-                  </text>
-                </g>
-                <g id="trail-layer"><path d="M530 562V398H677" /></g>
-                <g id="route-layer" hidden>
-                  <path id="route-halo" />
-                  <path id="route-path" />
-                  <g id="goal-marker" transform="translate(310 307)">
-                    <circle r="12" />
-                    <circle r="4" />
-                    <text x="20" y="5" id="goal-marker-label">会议室</text>
-                  </g>
-                  <circle id="lookahead" cx="620" cy="395" r="4" />
-                </g>
-                <g id="robot-marker" transform="translate(680 395)">
-                  <circle class="robot-range" r="54" />
-                  <path class="robot-fov" d="M0 0 85-54a101 101 0 0 1 0 108Z" />
-                  <circle class="robot-ring" r="19" />
-                  <rect
-                    class="robot-body"
-                    x="-12"
-                    y="-9"
-                    width="24"
-                    height="18"
-                    rx="4"
-                  />
-                  <path class="robot-arrow" d="m-3-5 9 5-9 5" />
-                  <rect
-                    class="robot-label-bg"
-                    x="-28"
-                    y="30"
-                    width="56"
-                    height="22"
-                    rx="4"
-                  />
-                  <text x="0" y="45">Go2-W</text>
-                </g>
-                <g id="pose-markers">
-                  <g transform="translate(490 443)">
-                    <circle r="4" />
-                    <text x="10" y="4">A</text>
-                  </g>
-                  <g transform="translate(710 525)">
-                    <circle r="4" />
-                    <text x="10" y="4">起点</text>
-                  </g>
-                </g>
-              </g>
-            </g>
-          </svg>
+          <!-- 3D 视图由 map3d.js 挂载到这里 -->
+          <div id="map3d" class="map3d" aria-label="三维地图视图"></div>
           <div class="map-top-tools">
             <div
               class="segmented view-options"
@@ -757,7 +582,7 @@
       </form>
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-    <script src="api.js?v=2"></script>
-    <script src="app.js?v=5"></script>
+    <script src="vendor/roslib.min.js"></script>
+    <script type="module" src="app.js?v=6"></script>
   </body>
 </html>

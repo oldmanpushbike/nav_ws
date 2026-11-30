@@ -1820,3 +1820,15 @@ body.map-fullscreen .map-fullscreen-hud {
 .loc-pose-pick[hidden] {
   display: none;
 }
+
+/* 3D 视图容器 */
+.map3d {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+.map3d canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
