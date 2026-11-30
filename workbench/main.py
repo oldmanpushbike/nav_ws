@@ -40,7 +40,8 @@ def build_api(*, maps_root: Path, start_ros: bool = True) -> Api:
             sampler_cache[key] = GroundSampler.from_pcd(key)
         return sampler_cache[key]
 
-    return Api(context, projects, ground_factory=ground_factory)
+    return Api(context, projects, ground_factory=ground_factory,
+               allow_process=start_ros)
 
 
 def main(argv: list[str] | None = None) -> int:

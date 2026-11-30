@@ -1797,3 +1797,26 @@ body.map-fullscreen .map-fullscreen-hud {
   font-size: 12px;
   color: var(--secondary);
 }
+
+/* 定位启动方式：自动 / 点位 / 手动 */
+.loc-start-mode,
+.loc-pose-pick {
+  border-top: 1px solid var(--line);
+  padding: 11px 16px;
+  font-size: 13.5px;
+}
+.loc-start-mode select,
+.loc-pose-pick select {
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font: inherit;
+  font-size: 13.5px;
+  text-align: right;
+  max-width: 60%;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.loc-pose-pick[hidden] {
+  display: none;
+}

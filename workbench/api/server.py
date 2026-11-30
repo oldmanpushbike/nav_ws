@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -17,6 +18,35 @@ from .routes import Api, Response
 
 #: 允许的请求体上限。动作都是小 JSON，超过这个多半是误用。
 MAX_BODY = 1 << 20
+
+
+def _local_ipv4_addresses() -> set[str]:
+    """本机所有非回环 IPv4，用于构建 Host 白名单。"""
+    addrs: set[str] = set()
+    try:
+        out = subprocess.run(["ip", "-br", "-4", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=2)
+        for line in out.stdout.splitlines():
+            for token in line.split()[2:]:
+                if "/" in token:
+                    addrs.add(token.split("/")[0])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return addrs
+
+
+def build_allowed_hosts(bind_addr: str) -> set[str]:
+    """Host 白名单。
+
+    绑定 127.0.0.1 时只允许本机；绑定 0.0.0.0 时把本机所有网卡地址也加进来，
+    这样手机能访问但伪造 Host 的外部请求仍被拒。
+    """
+    hosts = {"localhost", "127.0.0.1", "::1"}
+    if bind_addr in ("0.0.0.0", "::", ""):
+        hosts |= _local_ipv4_addresses()
+    else:
+        hosts.add(bind_addr)
+    return hosts
 
 
 class WorkbenchServer:
@@ -28,6 +58,7 @@ class WorkbenchServer:
         self.static_dir = Path(static_dir) if static_dir else None
         self.host = host
         self.port = port
+        self.allowed_hosts = build_allowed_hosts(host)
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -94,6 +125,22 @@ def _make_handler(server: WorkbenchServer):
         def log_message(self, fmt, *args):     # noqa: A003 - 基类签名
             return                              # 静默，避免刷屏
 
+        def _host_allowed(self) -> bool:
+            """来源 Host 必须在白名单内，挡住伪造 Host 的跨站请求。
+
+            9090 的 rosbridge 没有认证，这里多一层能少一类误访问。
+            """
+            parsed = urlparse("http://" + (self.headers.get("Host") or ""))
+            return bool(parsed.hostname) and parsed.hostname in server.allowed_hosts
+
+        def _reject_host(self) -> None:
+            host = urlparse("http://" + (self.headers.get("Host") or "")).hostname
+            self._send(Response(403, {
+                "ok": False,
+                "error": f"拒绝访问：{host} 不在允许列表；"
+                         "请用启动时打印的局域网地址访问",
+            }))
+
         def _send(self, response: Response) -> None:
             body = response.body()
             self.send_response(response.status)
@@ -135,6 +182,8 @@ def _make_handler(server: WorkbenchServer):
             return True
 
         def do_GET(self):                   # noqa: N802 - 基类命名
+            if not self._host_allowed():
+                return self._reject_host()
             parsed = urlparse(self.path)
             path = parsed.path
             if path.startswith("/api/"):
@@ -144,6 +193,8 @@ def _make_handler(server: WorkbenchServer):
                 self._send(Response(404, {"ok": False, "error": "未找到"}))
 
         def do_POST(self):                  # noqa: N802
+            if not self._host_allowed():
+                return self._reject_host()
             parsed = urlparse(self.path)
             try:
                 length = int(self.headers.get("Content-Length") or 0)

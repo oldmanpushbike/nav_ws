@@ -125,6 +125,19 @@
               <span class="loc-badge" id="loc-badge">未启动</span>
             </div>
 
+            <label class="setting-row loc-start-mode" for="start-mode">
+              <span>启动方式</span>
+              <select id="start-mode">
+                <option value="auto">自动匹配（默认）</option>
+                <option value="pose">从固定点位启动</option>
+                <option value="manual">在地图上指定位姿</option>
+              </select>
+            </label>
+            <label class="setting-row loc-pose-pick" for="start-pose-select" hidden>
+              <span>固定点位</span>
+              <select id="start-pose-select"></select>
+            </label>
+
             <div class="loc-actions">
               <button class="primary" id="start-localization">启动定位</button>
               <button class="secondary" id="stop-localization" hidden>
@@ -683,17 +696,12 @@
         <h2>选择地图</h2>
         <button class="done-button" data-close="project-dialog">完成</button>
       </div>
-      <div class="grouped project-list">
-        <button data-project="一层门厅">
-          <span>一层门厅</span><span class="project-check">✓</span></button
-        ><button data-project="三层走廊">
-          <span>三层走廊</span
-          ><span class="project-check" hidden>✓</span></button
-        ><button data-project="实验室" disabled title="请先生成完整导航地图包">
-          <span>实验室</span><span class="project-check" hidden>✓</span>
-        </button>
+      <div class="grouped project-list" id="project-list">
+        <!-- 由后端 /api/projects 填充 -->
       </div>
-      <p class="sheet-note">项目切换为交互示意，使用同一份演示地图。</p>
+      <p class="sheet-note" id="project-note">
+        只列出已完成打包的地图才能用于导航。
+      </p>
     </dialog>
     <dialog id="alignment-dialog">
       <div class="sheet-header">

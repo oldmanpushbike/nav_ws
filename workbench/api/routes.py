@@ -77,10 +77,13 @@ class Api:
     所有依赖由构造注入，方便测试时不启动 ROS。
     """
 
-    def __init__(self, context, projects, ground_factory: Callable[[Path], Any] | None = None):
+    def __init__(self, context, projects, ground_factory: Callable[[Path], Any] | None = None,
+                 *, allow_process: bool = True):
         self.context = context
         self.projects = projects
         self._ground_factory = ground_factory
+        self.allow_process = allow_process
+        """False 时禁止启动子进程（--no-ros），只让界面联调用。"""
         self._sampler_cache: dict[str, Any] = {}
 
         self.mapping = MappingTask(context, SensorStack(context))
@@ -155,10 +158,19 @@ class Api:
         )
 
     # ── 写 ────────────────────────────────────────────────
+    #: 会拉起 ROS 进程的动作。--no-ros 时直接拒绝，避免误启动机器人侧服务。
+    PROCESS_ACTIONS = frozenset({
+        "start", "localize", "start_nav", "nav_execute", "kill_all_services",
+    })
+
     def dispatch(self, action: str, data: dict) -> Response:
         handler = self.actions.get(action)
         if handler is None:
             return Response.bad(f"未知操作: {action}")
+        if not self.allow_process and action in self.PROCESS_ACTIONS:
+            return Response.bad(
+                "当前以 --no-ros 运行，不能启动 ROS 服务；"
+                "需要实际操作请去掉 --no-ros 重新启动")
         try:
             return handler(data)
         except ValueError as exc:

@@ -75,7 +75,7 @@ class FakeRos:
         return True
 
 
-def build(now=None, runtime=None, ros=None, with_pcd=False):
+def build(now=None, runtime=None, ros=None, with_pcd=False, allow_process=True):
     tmp = tempfile.TemporaryDirectory()
     store = ProjectStore(Path(tmp.name))
     project = store.create("测试项目")
@@ -84,7 +84,7 @@ def build(now=None, runtime=None, ros=None, with_pcd=False):
         project.mark_stage("bundle")
 
     context = TaskContext(runtime=runtime or FakeRuntime(), ros=ros or FakeRos())
-    api = Api(context, store, ground_factory=None)
+    api = Api(context, store, ground_factory=None, allow_process=allow_process)
     return api, store, project, tmp
 
 
@@ -264,6 +264,62 @@ class NavigateApiTests(unittest.TestCase):
         self.api.dispatch("start_nav", {"project": self.name})
         response = self.api.dispatch("kill_all_services", {})
         self.assertEqual(response.status, 200)
+
+
+class NoRosGuardTests(unittest.TestCase):
+    """--no-ros 时不能拉起任何 ROS 进程。"""
+
+    def test_process_actions_are_rejected(self):
+        api, store, project, tmp = build(with_pcd=True, allow_process=False)
+        try:
+            for action in ("start", "localize", "start_nav", "nav_execute"):
+                with self.subTest(action=action):
+                    upstream = api.context.runtime.spawned[:]
+                    response = api.dispatch(action, {"project": project.root.name})
+                    self.assertEqual(response.status, 400)
+                    self.assertIn("--no-ros", response.payload["error"])
+                    self.assertEqual(api.context.runtime.spawned, upstream,
+                                     "不应启动任何进程")
+        finally:
+            tmp.cleanup()
+
+    def test_read_only_actions_still_work(self):
+        api, store, project, tmp = build(allow_process=False)
+        try:
+            self.assertEqual(api.status().status, 200)
+            self.assertEqual(api.dispatch("pose_add", {
+                "project": project.root.name, "name": "门厅", "x": 0, "y": 0,
+            }).status, 200)
+        finally:
+            tmp.cleanup()
+
+
+class HostAllowlistTests(unittest.TestCase):
+    """局域网可访问，但伪造 Host 的请求要被拒。"""
+
+    def test_localhost_only_binding(self):
+        from workbench.api.server import build_allowed_hosts
+
+        hosts = build_allowed_hosts("127.0.0.1")
+        self.assertIn("localhost", hosts)
+        self.assertIn("127.0.0.1", hosts)
+        self.assertNotIn("192.168.1.50", hosts)
+
+    def test_wildcard_binding_includes_lan_addresses(self):
+        from workbench.api.server import build_allowed_hosts
+
+        hosts = build_allowed_hosts("0.0.0.0")
+        self.assertIn("localhost", hosts)
+        self.assertIn("127.0.0.1", hosts)
+        # 具体网卡地址取决于本机，至少要有回环以外的条目或为空集合也不报错
+        self.assertIsInstance(hosts, set)
+
+    def test_specific_bind_address_allowed(self):
+        from workbench.api.server import build_allowed_hosts
+
+        hosts = build_allowed_hosts("192.168.1.10")
+        self.assertIn("192.168.1.10", hosts)
+        self.assertIn("127.0.0.1", hosts)
 
 
 class HttpRoutingTests(unittest.TestCase):

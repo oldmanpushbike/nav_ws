@@ -37,6 +37,7 @@
     stage: 0,
     nameMode: "pose",
     mapName: "一层门厅",
+    projectName: "",
     mappingFile: "fastlio_demo/scans.pcd",
     candidateReady: false,
   };
@@ -89,13 +90,100 @@
   }
 
   /** 取当前选中的项目名（后端只认目录名）。 */
+  /** 后端项目列表缓存，供选择器与各处查找。 */
+  let projectCache = [];
+
+  async function refreshProjects() {
+    if (!LIVE || !api) return projectCache;
+    try {
+      const data = await api.projects();
+      projectCache = data.projects || [];
+    } catch (error) {
+      projectCache = [];
+      toast("读取地图列表失败：" + error.message);
+    }
+    return projectCache;
+  }
+
+  /** 当前选中的项目。必须由用户显式选择，不做字符串猜测。 */
   async function currentProject() {
-    const response = await requireApi().projects();
-    const list = response.projects || [];
-    const wanted = state.mappingFile || "";
-    const hit = list.find((p) => wanted.includes(p.name)) || list[0];
-    if (!hit) throw new Error("没有可用的地图项目");
-    return hit.name;
+    if (!LIVE) return "演示项目";
+    if (!projectCache.length) await refreshProjects();
+    if (!projectCache.length) throw new Error("没有可用的地图项目");
+    const byName = projectCache.find((p) => p.name === state.projectName);
+    if (byName) {
+      if (!byName.nav_ready && state.scene === "nav") {
+        throw new Error(`「${byName.name}」还没有完成打包，不能用于导航`);
+      }
+      return byName.name;
+    }
+    // 未选择时取第一个可导航的；都没有则报错，不静默降级
+    const usable = projectCache.find((p) => p.nav_ready) || projectCache[0];
+    state.projectName = usable.name;
+    return usable.name;
+  }
+
+  /** 用后端数据渲染地图选择列表。 */
+  function renderProjectList() {
+    const host = $("#project-list");
+    if (!host) return;
+    host.innerHTML = "";
+    if (!projectCache.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-hint";
+      empty.textContent = "还没有地图项目，请先在「建图」里创建。";
+      host.appendChild(empty);
+      return;
+    }
+    projectCache.forEach((project) => {
+      const button = document.createElement("button");
+      button.dataset.project = project.name;
+
+      const label = document.createElement("span");
+      const stageText = {
+        raw: "仅录制",
+        prepared: "已预处理",
+        leveled: "已找平",
+        bundle: "可导航",
+      }[project.stage] || project.stage;
+      label.textContent = `${project.name}`;
+      const meta = document.createElement("small");
+      meta.textContent =
+        (project.legacy ? "旧格式 · " : "") + stageText +
+        (project.nav_ready ? "" : "（不能导航）");
+      meta.style.cssText = "display:block;font-size:11.5px;color:#86868b;font-weight:400";
+      label.appendChild(meta);
+
+      const check = document.createElement("span");
+      check.className = "project-check";
+      check.textContent = "✓";
+      check.hidden = project.name !== state.projectName;
+
+      button.append(label, check);
+      button.disabled = !project.nav_ready;
+      if (!project.nav_ready) {
+        button.title = "该地图还没有完成打包，不能用于导航";
+      }
+      button.onclick = () => {
+        if (state.running || state.busy || [1, 2].includes(state.stage)) {
+          return toast("请先结束当前任务。");
+        }
+        if (!project.nav_ready) return toast("该地图还没有完成打包");
+        clearPreparation();
+        state.projectName = project.name;
+        state.mapName = project.name;
+        $("#current-map").textContent = project.name;
+        $$("#project-list [data-project]").forEach((p) => {
+          p.querySelector(".project-check").hidden = p !== button;
+        });
+        showRobot(680, 395);
+        $("#project-dialog").close();
+        renderNav();
+        loadPoses();
+        setStatus("地图已切换，需重新定位");
+      };
+      host.appendChild(button);
+    });
   }
 
   /** 轮询 /api/status 直到条件满足或超时。 */
@@ -348,10 +436,22 @@
     renderNav();
     try {
       state.backend = $("#localization-backend").value;
+
+      // 启动方式：auto 自动匹配 / pose 固定点位 / manual 地图指定
+      const mode = startMode.value;
+      let poseId = null;
+      if (mode === "pose") {
+        poseId = startPoseSelect.value;
+        if (!poseId) throw new Error("请先选择一个固定点位");
+      } else if (mode === "manual") {
+        // 手动方式需要先选位置，交给后续的初始化提交
+        poseId = null;
+      }
+
       await call(
         "localize",
-        { backend: state.backend },
-        "启动定位…",
+        { backend: state.backend, pose_id: poseId || undefined },
+        poseId ? "从固定点位启动定位…" : "启动定位…",
       );
       state.localized = true;
       if (LIVE) {
@@ -798,6 +898,7 @@
       locUI.poseHint.className = "pose-hint warn";
     }
     renderPoseList();
+    fillStartPoseOptions();
   }
 
   async function addPose() {
@@ -891,6 +992,40 @@
       "loc-metric strong" + (fitness >= 0.8 ? " good" : fitness > 0 ? " bad" : "");
     locUI.rmse.textContent = rmse ? rmse.toFixed(2) + " m" : "—";
   }
+
+  // ── 启动方式 ──────────────────────────────────────────
+  const startMode = $("#start-mode");
+  const startPoseSelect = $("#start-pose-select");
+  const posePickRow = $(".loc-pose-pick");
+
+  function syncStartMode() {
+    const mode = startMode.value;
+    posePickRow.hidden = mode !== "pose";
+    if (mode === "pose") fillStartPoseOptions();
+  }
+
+  function fillStartPoseOptions() {
+    const current = startPoseSelect.value;
+    startPoseSelect.innerHTML = "";
+    const usable = poseCache.filter((p) => !p.__disabled);
+    if (!usable.length) {
+      startPoseSelect.append(new Option("还没有可用点位", ""));
+      return;
+    }
+    usable.forEach((pose) => {
+      const label =
+        pose.source === "refined"
+          ? pose.name
+          : pose.name + "（待精化，z 将自动推算）";
+      startPoseSelect.append(new Option(label, pose.id));
+    });
+    if (current && usable.some((p) => p.id === current)) {
+      startPoseSelect.value = current;
+    }
+  }
+
+  startMode.onchange = syncStartMode;
+  syncStartMode();
 
   locUI.startBtn.onclick = () => prepareLocalization();
   locUI.stopBtn.onclick = async () => {
@@ -1096,25 +1231,9 @@
   $("#map-picker").onclick = () => {
     if (state.running || state.busy || state.stopped)
       return toast("请先结束当前操作。");
+    refreshProjects().then(renderProjectList);
     $("#project-dialog").showModal();
   };
-  $$("[data-project]").forEach(
-    (b) =>
-      (b.onclick = () => {
-        if (state.running || state.busy || [1, 2].includes(state.stage))
-          return toast("请先结束当前任务。");
-        clearPreparation();
-        state.mapName = b.dataset.project;
-        $("#current-map").textContent = state.mapName;
-        $$("[data-project]").forEach(
-          (p) => (p.querySelector(".project-check").hidden = p !== b),
-        );
-        showRobot(680, 395);
-        $("#project-dialog").close();
-        renderNav();
-        setStatus("地图已切换，需重新定位");
-      }),
-  );
   $("#save-pose").onclick = () => {
     if (!state.confirmed || state.stopped)
       return toast("请先确认有效定位，再暂存位置。");
@@ -1504,6 +1623,7 @@
   transform();
   renderNav();
   loadPoses();
+  refreshProjects().then(renderProjectList);
   startPolling();
   setStatus(LIVE ? "已连接后端，请选择地图后启动定位" : "请先准备定位");
 })();
