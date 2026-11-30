@@ -13,6 +13,7 @@
  */
 import * as THREE from "./vendor/three.module.js";
 import { OrbitControls } from "./vendor/jsm/controls/OrbitControls.js";
+import { decimate } from "./geometry.js";
 
 /** 把 Rosbridge 的 PointCloud2 解成 {positions: Float32Array, count}。 */
 function parsePointCloud2(msg) {
@@ -186,6 +187,14 @@ export class MapView3D {
     this.onPick = options.onPick || (() => {});
     this.picking = false;
 
+    // 实时扫描最多显示的点数。手机 GPU 更弱，可以调更小。
+    this.maxScanPoints = options.maxScanPoints || (
+      Math.min(innerWidth, innerHeight) < 700 ? 8000 : 20000
+    );
+    this.scanCapacity = 0;
+    this.scanPoints = null;
+    this.scanPointCount = 0;
+
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xeef1f4);
 
@@ -313,18 +322,89 @@ export class MapView3D {
     this.groups.map.visible = true;
   }
 
-  /** 实时扫描（/cloud_registered）。 */
+  /**
+   * 实时扫描（/cloud_registered）。
+   *
+   * 每秒刷新十几次，不能每次重建 BufferGeometry：
+   * - 首次创建后复用同一对象，只更新顶点数据
+   * - 点数超过上限先抽稀，手机端才扛得住
+   * - 预分配容量，避免频繁扩容
+   */
   setScanCloud(parsed) {
-    this._replaceGroup(this.groups.scan, () => {
-      if (!parsed || !parsed.count) return [];
-      const points = buildPoints(parsed.positions, parsed.count, {
+    if (!parsed || !parsed.count) {
+      this.groups.scan.visible = false;
+      return;
+    }
+
+    const limited = decimate(parsed.positions, parsed.count, this.maxScanPoints);
+
+    if (!this.scanPoints) {
+      this.scanCapacity = Math.max(limited.count, 1000);
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(this.scanCapacity * 3), 3),
+      );
+      geometry.setAttribute(
+        "color",
+        new THREE.BufferAttribute(new Float32Array(this.scanCapacity * 3), 3),
+      );
+      geometry.setDrawRange(0, 0);
+      const material = new THREE.PointsMaterial({
         size: 0.05,
-        colorLow: 0xff7ac4,
-        colorHigh: 0xb14de0,
+        vertexColors: true,
+        transparent: true,
         opacity: 0.85,
+        sizeAttenuation: true,
       });
-      return [points];
-    });
+      this.scanPoints = new THREE.Points(geometry, material);
+      this.scanPoints.frustumCulled = false; // 点云经常跨越视锥，关掉省判断
+      this.groups.scan.add(this.scanPoints);
+    }
+
+    const geometry = this.scanPoints.geometry;
+    // 点数超出预分配容量时扩容（数组翻倍，避免每帧重分配）
+    if (limited.count > this.scanCapacity) {
+      this.scanCapacity = limited.count * 2;
+      geometry.setAttribute(
+        "position",
+        new THREE.BufferAttribute(new Float32Array(this.scanCapacity * 3), 3),
+      );
+      geometry.setAttribute(
+        "color",
+        new THREE.BufferAttribute(new Float32Array(this.scanCapacity * 3), 3),
+      );
+    }
+
+    const positionAttr = geometry.getAttribute("position");
+    const colorAttr = geometry.getAttribute("color");
+    positionAttr.array.set(limited.positions, 0);
+    positionAttr.needsUpdate = true;
+
+    // 按高度着色
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 2; i < limited.count * 3; i += 3) {
+      const z = limited.positions[i];
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const span = Math.max(maxZ - minZ, 1e-6);
+    const low = new THREE.Color(0xff7ac4);
+    const high = new THREE.Color(0xb14de0);
+    const temp = new THREE.Color();
+    for (let i = 0; i < limited.count; i++) {
+      const t = (limited.positions[i * 3 + 2] - minZ) / span;
+      temp.copy(low).lerp(high, Math.min(1, Math.max(0, t)));
+      colorAttr.array[i * 3] = temp.r;
+      colorAttr.array[i * 3 + 1] = temp.g;
+      colorAttr.array[i * 3 + 2] = temp.b;
+    }
+    colorAttr.needsUpdate = true;
+
+    geometry.setDrawRange(0, limited.count);
+    this.groups.scan.visible = true;
+    this.scanPointCount = limited.count;
   }
 
   /** 栅格层（可通行/禁行/风险），来自 HTTP /api/layers。 */

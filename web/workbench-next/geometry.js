@@ -63,3 +63,24 @@ export function transformPoints(positions, matrix) {
   return positions;
 }
 
+/**
+ * 等间隔抽稀。比随机采样快，且保持空间分布均匀。
+ * @param {Float32Array} positions 平的 xyz 数组
+ * @param {number} count 点数
+ * @param {number} maxPoints 上限
+ */
+export function decimate(positions, count, maxPoints) {
+  if (count <= maxPoints) return { positions, count };
+  const step = Math.ceil(count / maxPoints);
+  const kept = Math.floor(count / step);
+  const out = new Float32Array(kept * 3);
+  let w = 0;
+  for (let i = 0; i < count; i += step) {
+    out[w * 3] = positions[i * 3];
+    out[w * 3 + 1] = positions[i * 3 + 1];
+    out[w * 3 + 2] = positions[i * 3 + 2];
+    w++;
+  }
+  return { positions: out.subarray(0, w * 3), count: w };
+}
+

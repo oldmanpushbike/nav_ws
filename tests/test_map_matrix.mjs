@@ -1,4 +1,4 @@
-import { poseToMatrix, multiplyMatrix, transformPoints } from '../web/workbench-next/geometry.js';
+import { poseToMatrix, multiplyMatrix, transformPoints, decimate } from '../web/workbench-next/geometry.js';
 
 let pass = 0, fail = 0;
 function check(name, cond, detail) {
@@ -51,6 +51,31 @@ const odom = poseToMatrix({x:0,y:0,z:0,w:1}, {x:-9, y:-5, z:0}); // 机体在 ca
 const robotM = multiplyMatrix(mapToOdom, odom);
 check('机体落在 map 系 (1, 0)', close(robotM[12],1) && close(robotM[13],0),
   `得到 (${robotM[12]},${robotM[13]})`);
+
+console.log('点云抽稀');
+{
+  const n = 20000;
+  const pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { pos[i*3] = i; pos[i*3+1] = 0; pos[i*3+2] = 0; }
+
+  const small = decimate(pos, n, 5000);
+  check('超出上限时抽稀', small.count <= 5000, `得到 ${small.count}`);
+  check('抽稀后仍是完整 xyz', small.positions.length === small.count * 3);
+  check('保留首个点', small.positions[0] === 0);
+
+  const fits = decimate(pos, n, 50000);
+  check('未超上限时原样返回', fits.count === n && fits.positions === pos);
+
+  const tiny = decimate(pos, 10, 100);
+  check('少量点不丢', tiny.count === 10);
+
+  // 抽稀点应单调递增（等间隔采样的特征）
+  let monotonic = true;
+  for (let i = 1; i < small.count; i++) {
+    if (small.positions[i*3] <= small.positions[(i-1)*3]) { monotonic = false; break; }
+  }
+  check('顺序保持', monotonic);
+}
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 process.exit(fail ? 1 : 0);
