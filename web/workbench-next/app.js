@@ -675,23 +675,128 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     setStatus(reached ? "已到达（模拟）" : "已请求停止，需重新规划");
     renderNav();
   }
-  function tick(time) {
-    if (!state.running) return;
-    const dt = state.last ? Math.min((time - state.last) / 1000, 0.1) : 0;
-    state.last = time;
-    state.progress = Math.min(
-      1,
-      state.progress +
-        (dt * Number($("#speed").value)) / Math.max(0.01, state.distance),
-    );
-    const p = pointAt(state.progress);
-    showRobot(p.x, p.y);
-    if (state.progress >= 1) {
-      stopNavigation(true);
+  // ── 缺失函数恢复（3D 版本）────────────────────────────
+  /** 停止本地动画。真实运动由控制器负责，这里只是界面动画。 */
+  function stopAnimation() {
+    if (state.frame) cancelAnimationFrame(state.frame);
+    state.frame = 0;
+    state.running = false;
+    state.last = 0;
+  }
+
+  /** 沿路径按比例取点，用于显示行进进度。 */
+  function pointAt(ratio) {
+    const route = state.route;
+    if (!route || route.length < 2) return { x: 0, y: 0 };
+    const total = routeLength(route);
+    if (total <= 0) return { x: route[0][0], y: route[0][1] };
+    let target = Math.max(0, Math.min(1, ratio)) * total;
+    for (let i = 1; i < route.length; i++) {
+      const dx = route[i][0] - route[i - 1][0];
+      const dy = route[i][1] - route[i - 1][1];
+      const segment = Math.hypot(dx, dy);
+      if (target <= segment || i === route.length - 1) {
+        const t = segment > 0 ? Math.min(1, target / segment) : 0;
+        return {
+          x: route[i - 1][0] + dx * t,
+          y: route[i - 1][1] + dy * t,
+        };
+      }
+      target -= segment;
+    }
+    const last = route[route.length - 1];
+    return { x: last[0], y: last[1] };
+  }
+
+  function routeLength(route) {
+    let total = 0;
+    for (let i = 1; i < route.length; i++) {
+      total += Math.hypot(
+        route[i][0] - route[i - 1][0],
+        route[i][1] - route[i - 1][1],
+      );
+    }
+    return total;
+  }
+
+  /** 更新行程距离与预计时间显示。 */
+  function estimate() {
+    const speed = Number($("#speed").value) || 0.2;
+    const distance = state.distance || routeLength(state.route);
+    const trip = $("#trip-distance");
+    const time = $("#trip-time");
+    if (!trip) return;
+    if (!distance) {
+      trip.textContent = "尚未规划";
+      if (time) time.textContent = "";
       return;
     }
-    state.frame = requestAnimationFrame(tick);
+    trip.textContent = `${distance.toFixed(1)} m`;
+    if (time) time.textContent = `约 ${Math.max(1, Math.round(distance / speed))} 秒`;
   }
+
+  /** 全屏浮层：显示定位与路径状态，不额外请求。 */
+  function syncFullscreenHud() {
+    const localization = $("#hud-localization");
+    const path = $("#hud-path");
+    if (localization) {
+      localization.textContent = state.confirmed
+        ? "已确认"
+        : state.localized
+          ? "待确认"
+          : "未通过";
+    }
+    if (path) {
+      path.textContent = state.stopped
+        ? "已停止"
+        : state.running
+          ? "跟踪中"
+          : state.pathReady
+            ? "已规划"
+            : "无";
+    }
+  }
+
+  /** 界面状态总入口。任何状态变化最后都调它，保证显示一致。 */
+  function renderNav() {
+    const localized = state.confirmed;
+    const gated = $("#nav-gated");
+    if (gated) gated.setAttribute("aria-disabled", localized ? "false" : "true");
+
+    const navigate = $("#navigate");
+    if (navigate) {
+      navigate.textContent = state.running
+        ? "停止导航"
+        : state.phase === "arrived"
+          ? "已到达"
+          : !localized
+            ? "准备定位"
+            : !state.pathReady
+              ? "规划路径"
+              : "开始导航";
+      navigate.disabled = state.stopped || state.busy || state.phase === "arrived";
+    }
+
+    const endButton = $("#end-navigation");
+    if (endButton) {
+      endButton.hidden = !state.localized || state.running || state.busy;
+      endButton.textContent = "结束定位";
+    }
+
+    const places = $("#places");
+    if (places) {
+      places.querySelectorAll("[data-goal]").forEach((button) => {
+        const on = button.dataset.goal === state.goal;
+        button.classList.toggle("selected", on);
+        button.setAttribute("aria-pressed", String(on));
+      });
+    }
+
+    renderLocalizationCard();
+    syncFullscreenHud();
+    estimate();
+  }
+
   $("#navigate").onclick = async () => {
     if (state.stopped || state.busy) return;
     if (state.running) {
@@ -1103,7 +1208,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   function syncStartMode() {
     const mode = startMode.value;
-    posePickRow.hidden = mode !== "pose";
+    if (posePickRow) posePickRow.hidden = mode !== "pose";
     if (mode === "pose") fillStartPoseOptions();
   }
 

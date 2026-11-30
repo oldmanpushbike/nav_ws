@@ -140,6 +140,18 @@ class WorkbenchServer:
         return Response.file(pcd)
 
 
+def _content_type(path: Path) -> str:
+    return {
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "text/javascript; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".ico": "image/x-icon",
+    }.get(path.suffix.lower(), "application/octet-stream")
+
+
 def _make_handler(server: WorkbenchServer):
     class Handler(BaseHTTPRequestHandler):
         server_version = "Go2WWorkbench/1.0"
@@ -184,24 +196,40 @@ def _make_handler(server: WorkbenchServer):
                 return False                # 路径穿越
             if not candidate.is_file():
                 return False
-            suffix = candidate.suffix.lower()
-            content_type = {
-                ".html": "text/html; charset=utf-8",
-                ".css": "text/css; charset=utf-8",
-                ".js": "text/javascript; charset=utf-8",
-                ".json": "application/json; charset=utf-8",
-                ".svg": "image/svg+xml",
-                ".png": "image/png",
-                ".ico": "image/x-icon",
-            }.get(suffix, "application/octet-stream")
             payload = candidate.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", _content_type(candidate))
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
+            # 前端改动频繁，一律不缓存；版本号只用于区分构建
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
             self.end_headers()
             self.wfile.write(payload)
             return True
+
+        def do_HEAD(self):                  # noqa: N802 - 基类命名
+            """HEAD 只回响应头，便于排查缓存与类型问题。"""
+            if not self._host_allowed():
+                return self._reject_host()
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path.startswith("/api/"):
+                response = server.handle_get(path, parse_qs(parsed.query))
+            else:
+                relative = "index.html" if path in ("/", "") else path.lstrip("/")
+                root = server.static_dir
+                candidate = (root / relative).resolve() if root else None
+                if candidate and candidate.is_file():
+                    response = Response.file(candidate, _content_type(candidate))
+                else:
+                    response = Response(404, {"ok": False, "error": "未找到"})
+            body = response.body()
+            self.send_response(response.status)
+            self.send_header("Content-Type", response.content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+            self.end_headers()
 
         def do_GET(self):                   # noqa: N802 - 基类命名
             if not self._host_allowed():
