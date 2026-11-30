@@ -82,11 +82,19 @@
   // 通过 ?live=1 启用；默认仍走模拟，方便没有后端时预览界面。
   // 两者共用同一套流程约束（等状态、不许跳步），只是数据来源不同。
   const LIVE = new URLSearchParams(location.search).get("live") === "1";
-  const api = window.WorkbenchApi;
+  let api = window.WorkbenchApi || null;
 
+  // api.js 若因缓存/网络加载失败，页面其余功能仍应可用（模拟模式），
+  // 不能因为一个模块缺失就让所有按钮都失去响应。
   function requireApi() {
-    if (!api) throw new Error("api.js 未加载，无法连接后端");
+    if (!api) {
+      api = window.WorkbenchApi || null;
+      if (!api) throw new Error("api.js 未加载，无法连接后端；请刷新页面");
+    }
     return api;
+  }
+  if (!api) {
+    console.warn("api.js 未就绪，将只能使用模拟模式");
   }
 
   /** 取当前选中的项目名（后端只认目录名）。 */
@@ -352,6 +360,13 @@
         ? "约 " + Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒"
         : "约 " + seconds + " 秒";
   }
+  /** 安全设置元素文本，元素不存在时跳过而不是抛错。 */
+  function setText(selector, value) {
+    const element = $(selector);
+    if (element) element.textContent = value;
+    return element;
+  }
+
   function renderNav() {
     $("#avoidance").disabled = state.localized || state.busy;
     $("#localization-backend").disabled = state.localized || state.busy;
@@ -380,12 +395,8 @@
       "#end-navigation",
       state.localized && !state.running && !state.busy,
     );
-    $("#end-navigation").textContent = "结束定位";
-    $("#location-status").textContent = state.confirmed
-      ? "定位已确认（模拟）"
-      : state.localized
-        ? "待确认定位"
-        : "尚未定位";
+    setText("#end-navigation", "结束定位");
+    // 定位状态由定位卡片的徽标显示，这里不再重复
     visible(
       "#route-layer",
       state.pathReady && state.scene === "nav" && !state.stopped,
@@ -1564,6 +1575,19 @@
       stopNavigation();
     }
   });
+  // 兜底：任何未捕获的异常都在状态栏提示，而不是静默失效。
+  window.addEventListener("error", (event) => {
+    console.error("[workbench] 未捕获异常", event.error || event.message);
+    setStatus("界面出错：" + (event.message || "未知错误") + "，请刷新页面");
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    console.error("[workbench] 未处理的 Promise 拒绝", event.reason);
+    const message = event.reason && event.reason.message
+      ? event.reason.message
+      : String(event.reason);
+    setStatus("操作失败：" + message);
+  });
+
   // Stable sample points make the prototype reproducible and lightweight.
   function addPoints(host, segments, count, fill, opacity) {
     let html = "";
