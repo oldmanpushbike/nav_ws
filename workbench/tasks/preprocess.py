@@ -148,16 +148,17 @@ class PreprocessTask:
                 f"候选编号超出范围（共 {len(raw)} 个），请重新识别地面")
 
         try:
-            produced = _ground_module().level(pcd, raw[candidate_index], project.root)
+            # level() 返回 maps 下的相对路径，指向 leveled_* 目录里的 PCD
+            produced = Path(_WS_ROOT / "maps" / _ground_module().level(
+                pcd, raw[candidate_index], project.root.parent))
         except Exception as exc:              # noqa: BLE001
             return TaskResult.failure(f"找平失败: {exc}")
 
-        source_pcd = Path(produced) / "localization.pcd"
+        if not produced.is_file():
+            return TaskResult.failure(f"找平后没有生成文件: {produced}")
         target = project.leveled_dir / "localization.pcd"
-        if not source_pcd.is_file():
-            return TaskResult.failure("找平后没有生成 localization.pcd")
-        shutil.copy2(source_pcd, target)
-        transform_file = Path(produced) / "processing.json"
+        shutil.copy2(produced, target)
+        transform_file = produced.parent / "processing.json"
         if transform_file.is_file():
             shutil.copy2(transform_file, project.leveled_dir / "processing.json")
 

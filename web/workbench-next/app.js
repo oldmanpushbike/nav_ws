@@ -74,29 +74,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const detail = { method, path, ...(action ? { action } : {}), ...data };
     document.dispatchEvent(new CustomEvent("prototype:request", { detail }));
   }
-  async function simulate(
-    action,
-    data = {},
-    message = "处理中…",
-    method = "POST",
-    path = "/api/action",
-  ) {
-    const epoch = state.epoch;
-    intent(action, data, method, path);
-    setStatus(message);
-    await new Promise((resolve) => setTimeout(resolve, 330));
-    if (epoch !== state.epoch) throw new Error("操作已中止，请重新准备");
-    const fault = new URLSearchParams(location.search).get("demo_fault");
-    if (fault && fault === (action || path))
-      throw new Error("模拟接口失败：" + (action || path));
-  }
+
   // ── 真实后端调用 ──────────────────────────────────────
   // 通过 ?live=1 启用；默认仍走模拟，方便没有后端时预览界面。
   // 两者共用同一套流程约束（等状态、不许跳步），只是数据来源不同。
-  const LIVE = new URLSearchParams(location.search).get("live") === "1";
   let api = window.WorkbenchApi || null;
 
-  // api.js 若因缓存/网络加载失败，页面其余功能仍应可用（模拟模式），
+  // api.js 若因缓存/网络加载失败，页面其余功能仍应可用，
   // 不能因为一个模块缺失就让所有按钮都失去响应。
   function requireApi() {
     if (!api) {
@@ -114,7 +98,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   let projectCache = [];
 
   async function refreshProjects() {
-    if (!LIVE || !api) return projectCache;
+    if (!api) return projectCache;
     try {
       const data = await api.projects();
       projectCache = data.projects || [];
@@ -127,7 +111,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 当前选中的项目。必须由用户显式选择，不做字符串猜测。 */
   async function currentProject() {
-    if (!LIVE) return "演示项目";
+    
     if (!projectCache.length) await refreshProjects();
     if (!projectCache.length) throw new Error("没有可用的地图项目");
     const byName = projectCache.find((p) => p.name === state.projectName);
@@ -222,8 +206,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
    * 真实模式下失败会抛出带中文说明的 Error。
    */
   async function call(action, data, message, method, path) {
-    if (!LIVE) return simulate(action, data, message, method, path);
-    setStatus(message || "处理中…");
+        setStatus(message || "处理中…");
     const client = requireApi();
     if (!action) return client.request(path);
     switch (action) {
@@ -407,7 +390,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   const STAGE_ORDER = ["raw", "prepared", "leveled", "bundle"];
 
   async function loadPreview() {
-    if (!LIVE || !api || !view3d) return;
+    if (!api || !view3d) return;
     const stage = $("#preview-stage").value;
     const info = $("#preview-info");
     info.className = "preview-info";
@@ -468,7 +451,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 读取项目规划层。打包后才存在，失败不报错，只是没有可叠加的层。 */
   async function loadLayers() {
-    if (!LIVE || !api || !view3d) return;
+    if (!api || !view3d) return;
     try {
       const project = await currentProject();
       const data = await api.layers(project);
@@ -503,7 +486,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 加载项目静态地图到 3D 视图。 */
   async function loadStaticMap() {
-    if (!LIVE || !api || !view3d) return;
+    if (!api || !view3d) return;
     try {
       const project = await currentProject();
       const parsed = await RosBridge.fetchPcd(
@@ -602,15 +585,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         poseId ? "从固定点位启动定位…" : "启动定位…",
       );
       state.localized = true;
-      if (LIVE) {
-        // 真实模式必须等后端报告定位有效，不能只看请求成功
-        await waitFor(
-          (s) => (s.localization && s.localization.accepted) || s.mode === "idle",
-          { timeout: 30000 },
-        );
-      } else {
-        await call(null, {}, "等待实时里程计和匹配结果…", "GET", "/api/status");
-      }
+      // 必须等后端报告定位有效，不能只看请求成功
+      await waitFor(
+        (s) => (s.localization && s.localization.accepted) || s.mode === "idle",
+        { timeout: 30000 },
+      );
       if (state.backend === "python" || mode === "manual") {
         // 手动方式或 python 后端需要显式提交初值
         const p = goals[$("#start-pose").value] || { x: 680, y: 395 };
@@ -645,13 +624,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     renderNav();
     try {
       await call("nav_goal", mapPose(goals[state.goal]), "正在规划路径…");
-      if (LIVE) {
-        // 路径就绪由后端判断：定位有效 + 路径新鲜
-        await waitFor((s) => s.readiness && s.readiness.path_points >= 2,
-                      { timeout: 30000 });
-      } else {
-        await call(null, {}, "等待规划器返回路径…", "GET", "/api/status");
-      }
+      // 路径就绪由后端判断：定位有效 + 路径新鲜
+      await waitFor((s) => s.readiness && s.readiness.path_points >= 2,
+                    { timeout: 30000 });
       // 路径由 rosbridge 的 /planned_path 推送到 3D 视图，
       // 这里只等状态确认，不再本地画线。
       state.progress = 0;
@@ -1012,7 +987,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   async function loadPoses() {
-    if (!LIVE || !api) {
+    if (!api) {
       poseCache = [];
       poseStale = false;
       renderPoseList();
@@ -1035,7 +1010,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   async function addPose() {
-    if (!LIVE || !api) return toast("演示模式不保存点位");
+    if (!api) return toast("后端未连接，无法保存点位");
     if (!state.confirmed) return toast("定位合格后才能存点位");
     const name = window.prompt("给这个点位起个名字", "门厅");
     if (!name || !name.trim()) return;
@@ -1058,7 +1033,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   async function refinePose(pose) {
-    if (!LIVE || !api) return toast("演示模式不能精化");
+    if (!api) return toast("后端未连接，无法精化");
     try {
       const project = await currentProject();
       const result = await api.refinePose(project, pose.id);
@@ -1074,7 +1049,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   async function removePose(pose) {
-    if (!LIVE || !api) return toast("演示模式不能删除");
+    if (!api) return toast("后端未连接，无法删除");
     if (!window.confirm(`删除点位「${pose.name}」？`)) return;
     try {
       const project = await currentProject();
@@ -1157,7 +1132,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   locUI.startBtn.onclick = () => prepareLocalization();
   locUI.stopBtn.onclick = async () => {
-    if (LIVE && api) {
+    if (api) {
       try {
         await api.stopLocalization();
       } catch (error) {
@@ -1170,12 +1145,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   locUI.poseAdd.onclick = addPose;
   $("#pose-refresh").onclick = loadPoses;
 
-  // ── live 模式状态轮询 ─────────────────────────────────
+  // ── 状态轮询 ──────────────────────────────────────────
   // 每秒拉一次 /api/status：更新匹配度、点位可用性、路径就绪。
-  // 只在 live 模式跑，模拟模式靠本地状态驱动即可。
   let pollTimer = null;
   async function pollStatus() {
-    if (!LIVE || !api) return;
+    if (!api) return;
     try {
       const snapshot = await api.status();
       applyLiveLocalization(snapshot.localization);
@@ -1201,7 +1175,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
   }
   function startPolling() {
-    if (!LIVE || pollTimer) return;
+    if (pollTimer) return;
     pollTimer = setInterval(pollStatus, 1000);
     pollStatus();
   }
@@ -1486,12 +1460,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     let failed = "";
     try {
       const result = await call(action, data, message, method, path);
-      if (LIVE) {
-        // live 模式以后端返回的实际结果推进，不靠本地设定
-        applyMappingResult(action, result);
-      } else {
-        state.stage = next;
-      }
+      // 以后端返回的实际结果推进，不靠本地设定
+      applyMappingResult(action, result);
     } catch (error) {
       failed = error.message;
       toast(failed);
@@ -1579,14 +1549,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
     if (state.stage === 1) {
       // live 模式结束建图时必须命名；后端会直接归档到项目目录
-      if (LIVE) {
-        const name = window.prompt("给这次建图起个名字", "一层门厅");
-        if (!name || !name.trim()) return;
-        await mappingStep("finish", { name: name.trim() },
-                          "等待点云写入并归档…", 3);
-        return;
-      }
-      await mappingStep("finish", {}, "等待点云写入完成…", 2);
+      const name = window.prompt("给这次建图起个名字", "一层门厅");
+      if (!name || !name.trim()) return;
+      await mappingStep("finish", { name: name.trim() },
+                        "等待点云写入并归档…", 3);
       return;
     }
     if (state.stage === 2) {
@@ -1598,8 +1564,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         return toast("采样间距应为 0.01–1 米。");
       await mappingStep(
         "process",
-        { voxel: Number($("#sample").value),
-          ...(LIVE ? {} : { file: state.mappingFile }) },
+        { voxel: Number($("#sample").value) },
         "处理点云，等待新文件…",
         4,
       );
@@ -1607,21 +1572,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (state.stage === 4) {
-      if (LIVE) {
-        await mappingStep("ground_propose", {}, "识别地面候选…", 5);
-      } else {
-        await mappingStep(
-          null,
-          { file: state.mappingFile },
-          "识别当前文件的地面候选…",
-          5,
-          "GET",
-          "/api/ground",
-        );
-        state.candidateReady = state.stage === 5;
-        $("#ground-confirm").checked = false;
-        updateMapping();
-      }
+      await mappingStep("ground_propose", {}, "识别地面候选…", 5);
       return;
     }
     if (state.stage === 5) {
@@ -1630,7 +1581,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         "level",
         {
           candidate: Number($("#ground-candidate").value),
-          ...(LIVE ? {} : { file: state.mappingFile }),
+
         },
         "等待找平文件…",
         6,
@@ -1649,7 +1600,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         {
           resolution: Number($("#resolution").value),
           robot_radius: Number($("#robot-radius").value),
-          ...(LIVE ? {} : { file: state.mappingFile }),
+
         },
         "等待地图包生成与校验…",
         7,
