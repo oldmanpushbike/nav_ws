@@ -1230,16 +1230,13 @@
     updateMapping();
     let failed = "";
     try {
-      await simulate(action, data, message, method, path);
-      if (["finish", "process", "level", "package"].includes(action))
-        await simulate(
-          null,
-          {},
-          "等待后台任务完成与结果状态…",
-          "GET",
-          "/api/status",
-        );
-      state.stage = next;
+      const result = await call(action, data, message, method, path);
+      if (LIVE) {
+        // live 模式以后端返回的实际结果推进，不靠本地设定
+        applyMappingResult(action, result);
+      } else {
+        state.stage = next;
+      }
     } catch (error) {
       failed = error.message;
       toast(failed);
@@ -1249,6 +1246,69 @@
       updateMapping();
       if (failed) setStatus("操作未完成，请重试");
     }
+  }
+
+  /** 把后端返回值映射到本地的阶段与文件，失败时抛错中止流程。 */
+  function applyMappingResult(action, result) {
+    switch (action) {
+      case "start":
+        state.stage = 1;
+        break;
+      case "finish":
+        // 后端返回归档后的项目名与文件
+        if (result && result.project) {
+          state.mappingName = result.project;
+          state.mappingFile = result.file || "";
+          const label = $("#mapping-name");
+          if (label) label.textContent = result.project;
+        }
+        state.stage = 3; // 归档即完成「保留」，直接进入预处理
+        break;
+      case "process":
+        if (result && result.file) state.mappingFile = result.file;
+        state.stage = 4;
+        break;
+      case "ground_propose": {
+        const candidates = (result && result.candidates) || [];
+        fillGroundCandidates(candidates);
+        state.candidateReady = candidates.length > 0;
+        state.stage = 5;
+        $("#ground-confirm").checked = false;
+        break;
+      }
+      case "level":
+        if (result && result.file) state.mappingFile = result.file;
+        state.candidateReady = false;
+        state.stage = 6;
+        break;
+      case "package":
+        state.stage = 7;
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** 用后端返回的候选平面填充下拉框。 */
+  function fillGroundCandidates(candidates) {
+    const select = $("#ground-candidate");
+    if (!select) return;
+    select.innerHTML = "";
+    if (!candidates.length) {
+      select.append(new Option("没有找到候选平面", ""));
+      return;
+    }
+    candidates.forEach((item, index) => {
+      const tilt = Number(item.tilt).toFixed(1);
+      const height = Number(item.height).toFixed(2);
+      const count = Number(item.count).toLocaleString();
+      select.append(
+        new Option(
+          `候选 ${index + 1} · 高度 ${height} m · 倾角 ${tilt}° · ${count} 点`,
+          String(item.index),
+        ),
+      );
+    });
   }
   $("#ground-confirm").onchange = updateMapping;
   $("#discard-map").onclick = async () => {
@@ -1263,6 +1323,14 @@
       return;
     }
     if (state.stage === 1) {
+      // live 模式结束建图时必须命名；后端会直接归档到项目目录
+      if (LIVE) {
+        const name = window.prompt("给这次建图起个名字", "一层门厅");
+        if (!name || !name.trim()) return;
+        await mappingStep("finish", { name: name.trim() },
+                          "等待点云写入并归档…", 3);
+        return;
+      }
       await mappingStep("finish", {}, "等待点云写入完成…", 2);
       return;
     }
@@ -1275,7 +1343,8 @@
         return toast("采样间距应为 0.01–1 米。");
       await mappingStep(
         "process",
-        { file: state.mappingFile, voxel: Number($("#sample").value) },
+        { voxel: Number($("#sample").value),
+          ...(LIVE ? {} : { file: state.mappingFile }) },
         "处理点云，等待新文件…",
         4,
       );
@@ -1286,17 +1355,21 @@
       return;
     }
     if (state.stage === 4) {
-      await mappingStep(
-        null,
-        { file: state.mappingFile },
-        "识别当前文件的地面候选…",
-        5,
-        "GET",
-        "/api/ground",
-      );
-      state.candidateReady = state.stage === 5;
-      $("#ground-confirm").checked = false;
-      updateMapping();
+      if (LIVE) {
+        await mappingStep("ground_propose", {}, "识别地面候选…", 5);
+      } else {
+        await mappingStep(
+          null,
+          { file: state.mappingFile },
+          "识别当前文件的地面候选…",
+          5,
+          "GET",
+          "/api/ground",
+        );
+        state.candidateReady = state.stage === 5;
+        $("#ground-confirm").checked = false;
+        updateMapping();
+      }
       return;
     }
     if (state.stage === 5) {
@@ -1304,8 +1377,8 @@
       await mappingStep(
         "level",
         {
-          file: state.mappingFile,
           candidate: Number($("#ground-candidate").value),
+          ...(LIVE ? {} : { file: state.mappingFile }),
         },
         "等待找平文件…",
         6,
@@ -1325,9 +1398,9 @@
       await mappingStep(
         "package",
         {
-          file: state.mappingFile,
           resolution: Number($("#resolution").value),
-          radius: Number($("#robot-radius").value),
+          robot_radius: Number($("#robot-radius").value),
+          ...(LIVE ? {} : { file: state.mappingFile }),
         },
         "等待地图包生成与校验…",
         7,

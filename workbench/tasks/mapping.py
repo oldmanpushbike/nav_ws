@@ -30,7 +30,8 @@ class SensorStack:
     def __init__(self, context: TaskContext):
         self.context = context
 
-    def start(self, *, params_file: Path | None = None) -> TaskResult:
+    def start(self, *, params_file: Path | None = None,
+              warmup: float = LIO_WARMUP) -> TaskResult:
         runtime = self.context.runtime
         if runtime.ros_ready():
             return TaskResult.failure("传感器已在运行，请先停止再启动")
@@ -42,12 +43,21 @@ class SensorStack:
                                           _WS_ROOT / "src/FAST_LIO_ROS2/config/mid360.yaml")]
         runtime.spawn("fastlio", lio_args)
 
-        deadline = time.monotonic() + LIO_WARMUP
+        # 等 LIO 真正开始跑，而不是 spawn 成功就算数：
+        # 进程可能立刻退出（缺依赖、雷达没接），这时必须报错而不是假装建图已开始。
+        deadline = time.monotonic() + warmup
         while time.monotonic() < deadline:
-            if self.context.runtime.ros_ready():
-                break
+            if not runtime.running("fastlio"):
+                self.stop()
+                return TaskResult.failure(
+                    "LIO 启动后立即退出，请检查雷达连接与 FAST-LIO 日志")
+            if runtime.ros_ready():
+                return TaskResult.success("传感器已启动")
             time.sleep(0.5)
-        return TaskResult.success("传感器已启动")
+
+        self.stop()
+        return TaskResult.failure(
+            f"等待 LIO 就绪超时（{warmup:.0f} 秒），请检查雷达是否正在输出点云")
 
     def stop(self) -> list[str]:
         return self.context.runtime.stop("fastlio", "livox")

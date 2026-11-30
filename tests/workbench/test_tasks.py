@@ -151,6 +151,49 @@ class MappingTaskTests(unittest.TestCase):
         self.assertIn("名字", result.message)
 
 
+class SensorStackTests(unittest.TestCase):
+    """传感器启动后必须验证 LIO 真的在跑，不能 spawn 成功就返回。"""
+
+    def _stack(self, runtime):
+        return SensorStack(make_context(runtime=runtime))
+
+    def test_fails_when_lio_exits_immediately(self):
+        class DyingRuntime(FakeRuntime):
+            """spawn 成功但进程立刻不在。"""
+
+            def spawn(self, name, args, *, ports=()):
+                self.spawned.append((name, list(args), tuple(ports)))
+
+            def ros_ready(self):
+                return False
+
+        runtime = DyingRuntime()
+        result = self._stack(runtime).start(warmup=0.2)
+        self.assertFalse(result.ok)
+        self.assertIn("立即退出", result.message)
+
+    def test_fails_on_timeout(self):
+        class SlowRuntime(FakeRuntime):
+            def ros_ready(self):
+                return False
+
+            def running(self, name):
+                return True      # 进程活着但一直不就绪
+
+        result = self._stack(SlowRuntime()).start(warmup=0.3)
+        self.assertFalse(result.ok)
+        self.assertIn("超时", result.message)
+
+    def test_succeeds_when_ready(self):
+        runtime = FakeRuntime()
+        result = self._stack(runtime).start(warmup=1.0)
+        self.assertTrue(result.ok)
+
+    def test_refuses_when_already_running(self):
+        runtime = FakeRuntime(running={"fastlio"})
+        self.assertFalse(self._stack(runtime).start(warmup=0.2).ok)
+
+
 class LocalizeGuardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
