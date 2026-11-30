@@ -330,9 +330,23 @@
             ><label
               ><span>行走轨迹</span
               ><input class="switch" type="checkbox" id="show-trail" /></label
-            ><label
-              ><span>叠加栅格</span
-              ><input class="switch" type="checkbox" id="overlay-grid"
+            >
+            <div class="popover-subtitle">规划层</div>
+            <label
+              ><span class="layer-key"><i class="layer-dot trav"></i>可通行</span
+              ><input class="switch" type="checkbox" id="layer-traversable"
+            /></label>
+            <label
+              ><span class="layer-key"><i class="layer-dot pre"></i>预禁行</span
+              ><input class="switch" type="checkbox" id="layer-preblocked"
+            /></label>
+            <label
+              ><span class="layer-key"><i class="layer-dot risk"></i>风险</span
+              ><input class="switch" type="checkbox" id="layer-risk"
+            /></label>
+            <label
+              ><span class="layer-key"><i class="layer-dot occ"></i>占据</span
+              ><input class="switch" type="checkbox" id="layer-occupied"
             /></label>
           </div>
           <aside class="local-view grouped" id="local-view" hidden>

@@ -158,6 +158,56 @@ class Api:
                            pcds=[p.name for p in project.pcd_candidates()],
                            poses=[p.to_dict() for p in project.poses_store().list()])
 
+    def layers(self, project_name: str, max_points: int = 50000) -> Response:
+        """读取项目的规划层（可通行/禁行/风险/占据）。
+
+        数据来自打包时生成的 navigation/layers.npz，不在请求时重算。
+        点太多时按步长抽稀，避免一次返回几十 MB。
+        """
+        try:
+            project = self.projects.get(project_name)
+        except KeyError:
+            return Response.missing("项目")
+
+        bundle = project.root if project.legacy else project.bundle_dir
+        layers_file = bundle / "navigation" / "layers.npz"
+        occupied_file = bundle / "occupied_preview.npz"
+        if not layers_file.is_file() and not occupied_file.is_file():
+            return Response.bad("该项目没有规划层，请先完成打包")
+
+        result: dict[str, dict] = {}
+        metadata: dict = {}
+        try:
+            import numpy as np
+
+            if layers_file.is_file():
+                with np.load(layers_file, allow_pickle=False) as data:
+                    for name in ("traversable", "preblocked", "risk"):
+                        key = f"{name}_points"
+                        if key not in data:
+                            continue
+                        points = data[key].reshape(-1, 3)
+                        step = max(1, -(-len(points) // max_points))
+                        result[name] = {
+                            "count": int(len(points)),
+                            "points": points[::step].tolist(),
+                        }
+            if occupied_file.is_file():
+                with np.load(occupied_file, allow_pickle=False) as data:
+                    points = data["points"].reshape(-1, 3)
+                    step = max(1, -(-len(points) // max_points))
+                    result["occupied"] = {
+                        "count": int(len(points)),
+                        "points": points[::step].tolist(),
+                    }
+            bundle_json = bundle / "bundle.json"
+            if bundle_json.is_file():
+                metadata = json.loads(bundle_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError) as exc:
+            return Response.bad(f"读取规划层失败: {exc}")
+
+        return Response.ok(layers=result, metadata=metadata)
+
     def poses_list(self, project_name: str) -> Response:
         try:
             project = self.projects.get(project_name)

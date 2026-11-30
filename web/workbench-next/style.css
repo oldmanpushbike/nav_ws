@@ -1832,3 +1832,29 @@ body.map-fullscreen .map-fullscreen-hud {
   width: 100%;
   height: 100%;
 }
+
+/* 图层弹层：规划层开关 */
+.popover-subtitle {
+  padding: 10px 14px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #86868b;
+  letter-spacing: 0.3px;
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+}
+.layer-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.layer-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.layer-dot.trav { background: #34c759; }
+.layer-dot.pre { background: #ff3b30; }
+.layer-dot.risk { background: #ffcc00; }
+.layer-dot.occ { background: #ff9500; }

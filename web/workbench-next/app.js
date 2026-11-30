@@ -403,6 +403,45 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     return total;
   }
 
+  // ── 规划层 ────────────────────────────────────────────
+  const LAYER_IDS = ["traversable", "preblocked", "risk", "occupied"];
+  let layersCache = null;
+
+  /** 读取项目规划层。打包后才存在，失败不报错，只是没有可叠加的层。 */
+  async function loadLayers() {
+    if (!LIVE || !api || !view3d) return;
+    try {
+      const project = await currentProject();
+      const data = await api.layers(project);
+      layersCache = data.layers || {};
+      applyLayers();
+    } catch (error) {
+      layersCache = null;
+      // 未打包的项目没有规划层，属于正常情况，不打扰用户
+      console.info("[workbench] 没有规划层：", error.message);
+    }
+  }
+
+  /** 按当前开关状态把图层加进场景。 */
+  function applyLayers() {
+    if (!view3d || !layersCache) return;
+    LAYER_IDS.forEach((name) => {
+      const toggle = $("#layer-" + name);
+      const wanted = toggle && toggle.checked;
+      const layer = layersCache[name];
+      view3d.setLayerPoints(name, wanted && layer ? layer.points : null);
+    });
+    view3d.setGroupVisible("grid", LAYER_IDS.some((n) => {
+      const toggle = $("#layer-" + n);
+      return toggle && toggle.checked;
+    }));
+  }
+
+  LAYER_IDS.forEach((name) => {
+    const toggle = $("#layer-" + name);
+    if (toggle) toggle.onchange = applyLayers;
+  });
+
   /** 加载项目静态地图到 3D 视图。 */
   async function loadStaticMap() {
     if (!LIVE || !api || !view3d) return;
@@ -413,6 +452,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       );
       view3d.setStaticCloud(parsed);
       view3d.resetView();
+      await loadLayers();
       toast(`已加载地图：${parsed.count.toLocaleString()} 点`);
     } catch (error) {
       toast("加载地图失败：" + error.message);

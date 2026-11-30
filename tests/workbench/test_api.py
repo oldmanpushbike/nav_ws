@@ -266,6 +266,47 @@ class NavigateApiTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
 
 
+class LayersApiTests(unittest.TestCase):
+    """规划层读取：依赖打包产物，缺文件时给出可理解的错误。"""
+
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build(with_pcd=True)
+        self.name = self.project.root.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_missing_project(self):
+        self.assertEqual(self.api.layers("不存在").status, 404)
+
+    def test_no_layers_file(self):
+        response = self.api.layers(self.name)
+        self.assertEqual(response.status, 400)
+        self.assertIn("规划层", response.payload["error"])
+
+    def test_reads_layers_from_bundle(self):
+        import numpy as np
+
+        nav = self.project.bundle_dir / "navigation"
+        nav.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            nav / "layers.npz",
+            traversable_points=np.array([[0, 0, 0], [1, 0, 0]], dtype=float),
+            preblocked_points=np.array([[2, 0, 0]], dtype=float),
+            risk_points=np.array([[3, 0, 0]], dtype=float),
+        )
+        (self.project.bundle_dir / "bundle.json").write_text(
+            json.dumps({"resolution": 0.3}), encoding="utf-8")
+
+        response = self.api.layers(self.name)
+        self.assertEqual(response.status, 200)
+        layers = response.payload["layers"]
+        self.assertEqual(layers["traversable"]["count"], 2)
+        self.assertEqual(len(layers["traversable"]["points"]), 2)
+        self.assertEqual(layers["preblocked"]["count"], 1)
+        self.assertEqual(response.payload["metadata"]["resolution"], 0.3)
+
+
 class NoRosGuardTests(unittest.TestCase):
     """--no-ros 时不能拉起任何 ROS 进程。"""
 

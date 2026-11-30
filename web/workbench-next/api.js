@@ -77,6 +77,7 @@
     projects: () => request("/api/projects"),
     project: (name) => request(`/api/projects/${encodeURIComponent(name)}`),
     poses: (project) => request(`/api/poses?project=${encodeURIComponent(project)}`),
+    layers: (project) => request(`/api/layers?project=${encodeURIComponent(project)}`),
 
     // ── 建图 ──────────────────────────────────────────────
     startMapping: () => action("start"),
