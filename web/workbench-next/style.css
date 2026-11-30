@@ -1500,3 +1500,83 @@ select:disabled {
   stroke: #83b99c;
   stroke-width: 2;
 }
+
+/* ─── 地图全屏预览 ────────────────────────────────────────
+   两种模式都支持：
+   - 原生全屏（Fullscreen API，桌面浏览器体验最好）
+   - 页面内放大（iOS Safari 不支持元素级全屏，退回这个）
+   两者共用 body.map-fullscreen 的版式，切换图标自动翻转。
+   ──────────────────────────────────────────────────────── */
+.viewport:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  border-radius: 0;
+  background: var(--bg);
+}
+.viewport:fullscreen #map-svg {
+  width: 100%;
+  height: 100%;
+}
+
+body.map-fullscreen {
+  overflow: hidden;
+}
+body.map-fullscreen .workspace > :not(.map-stage) {
+  display: none !important;
+}
+body.map-fullscreen .map-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+}
+body.map-fullscreen .viewport {
+  flex: 1;
+  border-radius: 0;
+  border: 0;
+  min-height: 0;
+}
+
+/* 全屏时把侧栏里的关键信息做成浮层，不占地图空间 */
+.map-fullscreen-hud {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  display: none;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 20px;
+  background: #ffffffd9;
+  border: 1px solid #ffffffa6;
+  box-shadow: 0 4px 16px #29374a14;
+  font-size: 12.5px;
+  color: #3c4652;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  z-index: 3;
+}
+body.map-fullscreen .map-fullscreen-hud {
+  display: flex;
+}
+.map-fullscreen-hud b {
+  font-weight: 600;
+  color: var(--text);
+}
+.map-fullscreen-hud .hud-sep {
+  width: 1px;
+  height: 12px;
+  background: #d7dce3;
+}
+
+/* 全屏时为触屏留出更大的滑块热区 */
+@media (pointer: coarse) {
+  .map-controls > button {
+    width: 46px;
+    height: 46px;
+  }
+}

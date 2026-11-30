@@ -40,6 +40,12 @@
           <path d="m9 5 7 7-7 7" />
         </symbol>
         <symbol id="expand" viewBox="0 0 24 24">
+          <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+        </symbol>
+        <symbol id="collapse" viewBox="0 0 24 24">
+          <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />
+        </symbol>
+        <symbol id="expand" viewBox="0 0 24 24">
           <path d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6" />
         </symbol>
         <symbol id="play" viewBox="0 0 24 24">
@@ -378,6 +384,13 @@
               <svg class="icon" aria-hidden="true"><use href="#layers" /></svg>
             </button>
           </div>
+          <div class="map-fullscreen-hud" aria-hidden="true">
+            <span>定位 <b id="hud-localization">未通过</b></span>
+            <span class="hud-sep"></span>
+            <span>路径 <b id="hud-path">无</b></span>
+            <span class="hud-sep"></span>
+            <span id="hud-hint">拖动平移 · 滚轮缩放 · Esc 退出</span>
+          </div>
           <div class="map-controls">
             <button id="zoom-in" aria-label="放大地图" title="放大地图">
               +</button
@@ -389,6 +402,14 @@
               title="回到默认视图"
             >
               <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
+            </button
+            ><button
+              id="toggle-fullscreen"
+              aria-label="全屏预览地图"
+              aria-pressed="false"
+              title="全屏预览地图（F）"
+            >
+              <svg class="icon" aria-hidden="true"><use href="#expand" /></svg>
             </button>
           </div>
           <div class="layers-popover grouped" id="layers-popover" hidden>
@@ -668,6 +689,7 @@
       </form>
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <script src="api.js?v=1"></script>
     <script src="app.js?v=3"></script>
   </body>
 </html>

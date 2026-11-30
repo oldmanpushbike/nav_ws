@@ -77,6 +77,87 @@
     if (fault && fault === (action || path))
       throw new Error("模拟接口失败：" + (action || path));
   }
+  // ── 真实后端调用 ──────────────────────────────────────
+  // 通过 ?live=1 启用；默认仍走模拟，方便没有后端时预览界面。
+  // 两者共用同一套流程约束（等状态、不许跳步），只是数据来源不同。
+  const LIVE = new URLSearchParams(location.search).get("live") === "1";
+  const api = window.WorkbenchApi;
+
+  function requireApi() {
+    if (!api) throw new Error("api.js 未加载，无法连接后端");
+    return api;
+  }
+
+  /** 取当前选中的项目名（后端只认目录名）。 */
+  async function currentProject() {
+    const response = await requireApi().projects();
+    const list = response.projects || [];
+    const wanted = state.mappingFile || "";
+    const hit = list.find((p) => wanted.includes(p.name)) || list[0];
+    if (!hit) throw new Error("没有可用的地图项目");
+    return hit.name;
+  }
+
+  /** 轮询 /api/status 直到条件满足或超时。 */
+  async function waitFor(predicate, { timeout = 20000, interval = 400 } = {}) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const snapshot = await requireApi().status();
+      if (predicate(snapshot)) return snapshot;
+      await new Promise((r) => setTimeout(r, interval));
+    }
+    throw new Error("等待超时，请检查后端状态");
+  }
+
+  /**
+   * 统一的调用入口：live 模式走真实后端，否则走模拟。
+   * 真实模式下失败会抛出带中文说明的 Error。
+   */
+  async function call(action, data, message, method, path) {
+    if (!LIVE) return simulate(action, data, message, method, path);
+    setStatus(message || "处理中…");
+    const client = requireApi();
+    if (!action) return client.request(path);
+    switch (action) {
+      case "localize":
+        return client.startLocalization({
+          project: await currentProject(),
+          backend: data.backend || data.localization_backend || "open3d",
+          poseId: data.pose_id,
+          manualPose: data.manual_pose,
+        });
+      case "nav_goal":
+        return client.navGoal(data);
+      case "nav_execute":
+        return client.navExecute();
+      case "nav_stop":
+        return client.navStop();
+      case "finish":
+        return client.finishMapping(data.name);
+      case "start":
+        return client.startMapping();
+      case "stop_localization":
+        return client.stopLocalization();
+      case "process":
+        return client.process(await currentProject(), data.voxel);
+      case "ground_propose":
+        return client.proposeGround(await currentProject());
+      case "level":
+        return client.level(await currentProject(), data.candidate);
+      case "package":
+        return client.package(await currentProject(), data.resolution,
+                              data.robot_radius);
+      case "pose_add":
+        return client.addPose(await currentProject(), data.pose || {});
+      case "pose_refine":
+        return client.refinePose(await currentProject(), data.id);
+      case "pose_remove":
+        return client.removePose(await currentProject(), data.id);
+      default:
+        return client.action(action, data);
+    }
+  }
+
   // These demo pixel coordinates are never suitable for real robot commands.
   function mapPose(p) {
     return {
@@ -221,7 +302,30 @@
       "#route-layer",
       state.pathReady && state.scene === "nav" && !state.stopped,
     );
+    syncFullscreenHud();
     estimate();
+  }
+
+  // 全屏浮层：不额外请求，复用当前状态
+  function syncFullscreenHud() {
+    const localization = $("#hud-localization");
+    const path = $("#hud-path");
+    if (localization) {
+      localization.textContent = state.confirmed
+        ? "已确认"
+        : state.localized
+          ? "待确认"
+          : "未通过";
+    }
+    if (path) {
+      path.textContent = state.stopped
+        ? "已停止"
+        : state.running
+          ? "跟踪中"
+          : state.pathReady
+            ? "已规划"
+            : "无";
+    }
   }
   function clearPreparation() {
     state.epoch++;
@@ -243,19 +347,21 @@
     renderNav();
     try {
       state.backend = $("#localization-backend").value;
-      await simulate(
+      await call(
         "localize",
-        { file: selectedFile(), localization_backend: state.backend },
+        { backend: state.backend },
         "启动定位…",
       );
       state.localized = true;
-      await simulate(
-        null,
-        {},
-        "等待实时里程计和匹配结果…",
-        "GET",
-        "/api/status",
-      );
+      if (LIVE) {
+        // 真实模式必须等后端报告定位有效，不能只看请求成功
+        await waitFor(
+          (s) => (s.localization && s.localization.accepted) || s.mode === "idle",
+          { timeout: 30000 },
+        );
+      } else {
+        await call(null, {}, "等待实时里程计和匹配结果…", "GET", "/api/status");
+      }
       if (state.backend === "python") {
         const p = goals[$("#start-pose").value] || { x: 680, y: 395 };
         await simulate(
@@ -288,8 +394,14 @@
     state.phase = "idle";
     renderNav();
     try {
-      await simulate("nav_goal", mapPose(goals[state.goal]), "正在规划路径…");
-      await simulate(null, {}, "等待规划器返回路径…", "GET", "/api/status");
+      await call("nav_goal", mapPose(goals[state.goal]), "正在规划路径…");
+      if (LIVE) {
+        // 路径就绪由后端判断：定位有效 + 路径新鲜
+        await waitFor((s) => s.readiness && s.readiness.path_points >= 2,
+                      { timeout: 30000 });
+      } else {
+        await call(null, {}, "等待规划器返回路径…", "GET", "/api/status");
+      }
       state.route = buildRoute();
       state.distance = length(state.route) / 34.5;
       state.progress = 0;
@@ -324,8 +436,8 @@
     state.operation = "nav";
     renderNav();
     try {
-      await simulate("nav_execute", {}, "执行请求已提交，等待控制器…");
-      await simulate(null, {}, "等待控制器反馈运行状态…", "GET", "/api/status");
+      await call("nav_execute", {}, "执行请求已提交，等待控制器…");
+      await call(null, {}, "等待控制器反馈运行状态…", "GET", "/api/status");
       state.running = true;
       state.last = 0;
       state.phase = "running";
@@ -567,6 +679,71 @@
     state.pan = { x: 0, y: 0 };
     transform();
   };
+
+  // ── 地图全屏预览 ──────────────────────────────────────
+  // 桌面优先用原生 Fullscreen API；iOS Safari 不支持元素级全屏，
+  // 退回到页面内放大的 body.map-fullscreen。两条路视觉一致。
+  const viewport = $("#viewport");
+  const fsButton = $("#toggle-fullscreen");
+
+  function nativeFullscreenActive() {
+    return document.fullscreenElement === viewport;
+  }
+  function inFullscreen() {
+    return nativeFullscreenActive() || document.body.classList.contains("map-fullscreen");
+  }
+  function syncFullscreenButton() {
+    const active = inFullscreen();
+    fsButton.setAttribute("aria-pressed", active ? "true" : "false");
+    fsButton.title = active ? "退出全屏预览（Esc）" : "全屏预览地图（F）";
+    fsButton.setAttribute("aria-label", fsButton.title);
+    const use = fsButton.querySelector("use");
+    if (use) use.setAttribute("href", active ? "#collapse" : "#expand");
+  }
+  async function enterFullscreen() {
+    if (viewport.requestFullscreen) {
+      try {
+        await viewport.requestFullscreen();
+        syncFullscreenButton();
+        return;
+      } catch {
+        /* 用户手势或策略拒绝时退回页面内放大 */
+      }
+    }
+    document.body.classList.add("map-fullscreen");
+    syncFullscreenButton();
+  }
+  async function exitFullscreen() {
+    if (nativeFullscreenActive()) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        /* 忽略：下面统一清理页面内状态 */
+      }
+    }
+    document.body.classList.remove("map-fullscreen");
+    syncFullscreenButton();
+  }
+  function toggleFullscreen() {
+    return inFullscreen() ? exitFullscreen() : enterFullscreen();
+  }
+
+  fsButton.onclick = toggleFullscreen;
+  document.addEventListener("fullscreenchange", syncFullscreenButton);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && document.body.classList.contains("map-fullscreen")) {
+      exitFullscreen();
+      return;
+    }
+    // F 键切换全屏，但不要在输入框里触发
+    const tag = (event.target.tagName || "").toLowerCase();
+    if (event.key.toLowerCase() === "f" && !event.metaKey && !event.ctrlKey
+        && tag !== "input" && tag !== "textarea") {
+      event.preventDefault();
+      toggleFullscreen();
+    }
+  });
+  syncFullscreenButton();
   function updateView() {
     visible("#cloud-layer", state.view === "cloud");
     visible("#grid-layer", state.view === "grid" || $("#overlay-grid").checked);
