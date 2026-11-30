@@ -7,6 +7,7 @@
  */
 import { MapView3D } from "./map3d.js";
 import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
+import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
 (() => {
   "use strict";
@@ -39,6 +40,9 @@ import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
     backend: "open3d",
     controllerMode: "unified",
     picking: false,
+    // map ← camera_init 变换（来自 /map_to_odom），用于把扫描叠到地图上
+    mapToOdom: null,
+    lastScan: null,
     frame: 0,
     last: 0,
     view: "cloud",
@@ -310,9 +314,8 @@ import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
       return;
     }
     if (kind === "cloud" && payload.parsed && view3d) {
-      // 扫描是 camera_init 系，与 map 系差一个 T_map_odom；
-      // 定位未确认前先不叠加，避免看起来「错位」。
-      if (state.confirmed) view3d.setScanCloud(payload.parsed);
+      state.lastScan = payload.parsed;
+      renderScan();
       return;
     }
     if (kind !== "message") return;
@@ -333,15 +336,53 @@ import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
       }
       return;
     }
-    if (topic === "/map_to_odom" || topic === "/Odometry") {
-      // 机器人在地图上的位置需要 map_to_odom 与 Odometry 复合；
-      // 这里只记录 Odometry，等定位确认后再显示。
-      if (topic === "/Odometry" && state.confirmed) {
-        const pose = message.pose.pose;
-        const yaw = quatToYaw(pose.orientation);
-        updateRobotDisplay(pose.position.x, pose.position.y, pose.position.z, yaw);
-      }
+    if (topic === "/map_to_odom") {
+      const pose = message.pose.pose;
+      state.mapToOdom = poseToMatrix(pose.orientation, pose.position);
+      renderScan();
+      return;
     }
+    if (topic === "/Odometry") {
+      // Odometry 是 camera_init 系下的机体位姿，乘上 map←camera_init 才是地图位置
+      state.odometry = message.pose.pose;
+      renderRobotOnMap();
+    }
+  }
+
+  /**
+   * 把机身系扫描变换到 map 系后显示。
+   *
+   * /cloud_registered 的点已在 camera_init（LIO 世界系）下，
+   * 与 map 系差一个 T_map_odom。没拿到这个变换前不显示，避免误判。
+   */
+  function renderScan() {
+    if (!view3d || !state.lastScan || !state.mapToOdom) return;
+    const { positions, count } = state.lastScan;
+    // 复制一份再变换，原始数据保留给下一帧比较
+    const mapped = transformPoints(new Float32Array(positions), state.mapToOdom);
+    view3d.setScanCloud({ positions: mapped, count });
+  }
+
+  /** 机体位姿复合到 map 系后显示。 */
+  function renderRobotOnMap() {
+    if (!state.odometry) return;
+    if (!state.mapToOdom) {
+      // 尚未定位：显示在 camera_init 原点，避免完全不画
+      const p = state.odometry.position;
+      const q = state.odometry.orientation;
+      showRobot(p.x, p.y, p.z, quatToYaw(q));
+      return;
+    }
+    const m = multiplyMatrix(
+      state.mapToOdom,
+      poseToMatrix(state.odometry.orientation, state.odometry.position),
+    );
+    // 取变换后的位置与朝向
+    const x = m[12];
+    const y = m[13];
+    const z = m[14];
+    const yaw = Math.atan2(m[1], m[0]);
+    showRobot(x, y, z, yaw);
   }
 
   function quatToYaw(q) {

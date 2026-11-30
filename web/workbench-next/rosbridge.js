@@ -5,6 +5,7 @@
  */
 import { createRosbridgeDecoder } from "./vendor/rosbridge_decoder.js";
 import { parsePointCloud2 } from "./map3d.js";
+import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
 const DECODER = createRosbridgeDecoder({});
 
@@ -137,4 +138,4 @@ export class RosBridge {
   }
 }
 
-export { parsePointCloud2 };
+export { parsePointCloud2, poseToMatrix, multiplyMatrix, transformPoints };
