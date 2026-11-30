@@ -1,0 +1,386 @@
+"""任务层测试。用假 runtime / 假 ROS，不启动任何进程或话题。"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from workbench.maps.project import ProjectStore
+from workbench.tasks.base import TaskContext, TaskResult
+from workbench.tasks.mapping import LocalizeTask, MappingTask, SensorStack, _resolve_pose
+from workbench.tasks.navigate import MIN_FITNESS, NavigateTask, SpeedLimitTask
+from workbench.tasks.preprocess import PreprocessTask
+
+
+class FakeRuntime:
+    def __init__(self, running=None, release_fail=None):
+        self.spawned: list[tuple[str, list, tuple]] = []
+        self.stopped: list[str] = []
+        self._running = set(running or ())
+        self._release_fail = release_fail or []
+
+    def spawn(self, name, args, *, ports=()):
+        self.spawned.append((name, list(args), tuple(ports)))
+        self._running.add(name)
+
+    def stop(self, *names):
+        held = []
+        for name in names:
+            self.stopped.append(name)
+            self._running.discard(name)
+            if name in self._release_fail:
+                held.append(f"{name}: port busy")
+        return held
+
+    def running(self, name):
+        return name in self._running
+
+    def snapshot(self):
+        return {"processes": {n: {"running": True} for n in self._running}}
+
+    def ros_ready(self):
+        return bool(self._running)
+
+
+class FakeRos:
+    def __init__(self, snapshot=None, publish_ok=True):
+        self._snapshot = snapshot or {}
+        self.publish_ok = publish_ok
+        self.goals: list[tuple] = []
+        self.actions: list[str] = []
+        self.stops = 0
+        self.speed_limits: list[float] = []
+
+    def snapshot(self):
+        return self._snapshot
+
+    def publish_goal(self, x, y, z, yaw=0.0, frame_id="map"):
+        self.goals.append((x, y, z, yaw, frame_id))
+        return self.publish_ok
+
+    def publish_initial_pose(self, x, y, z, yaw=0.0, frame_id="map"):
+        return self.publish_ok
+
+    def publish_stop(self):
+        self.stops += 1
+        return self.publish_ok
+
+    def publish_action(self, action, payload=None):
+        self.actions.append(action)
+        return self.publish_ok
+
+    def publish_speed_limit(self, limit):
+        self.speed_limits.append(limit)
+        return self.publish_ok
+
+
+def make_context(runtime=None, ros=None, now=None):
+    clock = (lambda: now) if isinstance(now, datetime) else datetime.now
+    return TaskContext(runtime=runtime or FakeRuntime(), ros=ros or FakeRos(),
+                       clock=clock)
+
+
+class PreprocessGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = ProjectStore(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_rejects_legacy_project(self):
+        legacy = self.root / "bundle_20260101_000000_000000"
+        legacy.mkdir()
+        project = self.store.get(legacy.name)
+        task = PreprocessTask(make_context())
+        self.assertFalse(task.run(project).ok)
+
+    def test_rejects_missing_raw_data(self):
+        project = self.store.create("空项目")
+        task = PreprocessTask(make_context())
+        result = task.run(project)
+        self.assertFalse(result.ok)
+        self.assertIn("01_raw", result.message)
+
+    def test_rejects_out_of_range_voxel(self):
+        project = self.store.create("项目")
+        (project.raw_dir / "scans.pcd").write_bytes(b"x")
+        task = PreprocessTask(make_context())
+        self.assertFalse(task.run(project, voxel=5.0).ok)
+        self.assertFalse(task.run(project, voxel=0.001).ok)
+
+    def test_rejects_missing_source_file(self):
+        project = self.store.create("项目")
+        task = PreprocessTask(make_context())
+        result = task.run(project, source="不存在.pcd")
+        self.assertFalse(result.ok)
+
+
+class MappingTaskTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = ProjectStore(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_start_spawns_sensors(self):
+        runtime = FakeRuntime()
+        task = MappingTask(make_context(runtime=runtime))
+        self.assertTrue(task.start().ok)
+        names = [n for n, _, _ in runtime.spawned]
+        self.assertIn("livox", names)
+        self.assertIn("fastlio", names)
+
+    def test_refuses_when_sensors_already_running(self):
+        runtime = FakeRuntime(running={"fastlio"})
+        task = MappingTask(make_context(runtime=runtime))
+        self.assertFalse(task.start().ok)
+
+    def test_finish_requires_name(self):
+        task = MappingTask(make_context())
+        result = task.finish(self.store, "   ")
+        self.assertFalse(result.ok)
+        self.assertIn("名字", result.message)
+
+
+class LocalizeGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = ProjectStore(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_requires_project(self):
+        task = LocalizeTask(make_context())
+        self.assertFalse(task.start().ok)
+
+    def test_rejects_project_without_pcd(self):
+        project = self.store.create("空项目")
+        task = LocalizeTask(make_context())
+        result = task.start(project=project)
+        self.assertFalse(result.ok)
+        self.assertIn("PCD", result.message)
+
+    def test_rejects_unknown_backend(self):
+        project = self.store.create("项目")
+        (project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        task = LocalizeTask(make_context())
+        self.assertFalse(task.start(project=project, backend="magic").ok)
+
+    def test_refine_requires_accepted_localization(self):
+        project = self.store.create("项目")
+        (project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        task = LocalizeTask(make_context())
+        result = task.refine_pose(project, "hall", {"accepted": False})
+        self.assertFalse(result.ok)
+        self.assertIn("未通过匹配", result.message)
+
+    def test_refine_writes_pose_and_radar_height(self):
+        project = self.store.create("项目")
+        (project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        pose = project.poses_store().add("门厅", x=5.0, y=2.0)
+
+        class FakeSampler:
+            def radar_height_for(self, x, y, z):
+                return 0.36
+
+        task = LocalizeTask(make_context())
+        result = task.refine_pose(project, pose.id, {
+            "accepted": True,
+            "fitness": 0.93,
+            "transform": [[1, 0, 0, 3.0], [0, 1, 0, -1.3], [0, 0, 1, 0.42], [0, 0, 0, 1]],
+            "yaw": 1.57,
+            "_ground_sampler": FakeSampler(),
+        })
+        self.assertTrue(result.ok)
+        refreshed = project.poses_store().get(pose.id)
+        self.assertAlmostEqual(refreshed.x, 3.0)
+        self.assertEqual(refreshed.source, "refined")
+        self.assertAlmostEqual(project.radar_height, 0.36)
+        self.assertEqual(project.radar_height_source, "refined")
+
+
+class ResolvePoseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = ProjectStore(self.root)
+        self.project = self.store.create("项目")
+        (self.project.bundle_dir / "localization.pcd").write_bytes(b"x")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_unknown_pose(self):
+        self.assertFalse(_resolve_pose(self.project, "nope", None).ok)
+
+    def test_pose_without_z_requires_sampler(self):
+        pose = self.project.poses_store().add("门厅", x=1, y=2)
+        result = _resolve_pose(self.project, pose.id, None)
+        self.assertFalse(result.ok)
+        self.assertIn("精化", result.message)
+
+    def test_pose_without_z_uses_sampler(self):
+        pose = self.project.poses_store().add("门厅", x=1, y=2)
+
+        class FakeSampler:
+            def resolve_z(self, x, y, radar_height):
+                return 0.42
+
+        result = _resolve_pose(self.project, pose.id, FakeSampler())
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.data["pose"]["z"], 0.42)
+
+    def test_refined_pose_uses_stored_z(self):
+        pose = self.project.poses_store().add("门厅", x=1, y=2)
+        self.project.poses_store().refine(pose.id, x=1, y=2, z=0.44, yaw=0.1)
+        result = _resolve_pose(self.project, pose.id, None)
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.data["pose"]["z"], 0.44)
+
+
+class NavigateReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = ProjectStore(self.root)
+        self.project = self.store.create("项目")
+        (self.project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        self.project.mark_stage("bundle")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _status(self, accepted=True, fitness=0.9, count=10, age=1.0, fresh=True):
+        return {
+            "localization": {"accepted": accepted, "fitness": fitness},
+            "path": {"count": count, "age": age, "fresh": fresh},
+        }
+
+    def test_requires_project_bundle(self):
+        empty = self.store.create("未打包")
+        task = NavigateTask(make_context())
+        self.assertFalse(task.start(project=empty).ok)
+
+    def test_start_spawns_nav(self):
+        runtime = FakeRuntime()
+        task = NavigateTask(make_context(runtime=runtime))
+        self.assertTrue(task.start(project=self.project).ok)
+        self.assertEqual(runtime.spawned[0][0], "nav")
+
+    def test_goal_before_start_rejected(self):
+        task = NavigateTask(make_context())
+        self.assertFalse(task.set_goal(1, 2, 0.3).ok)
+
+    def test_goal_publishes(self):
+        ros = FakeRos()
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"}), ros=ros))
+        task.start(project=self.project)
+        result = task.set_goal(3.0, -1.0, 0.4, 1.57)
+        self.assertTrue(result.ok)
+        self.assertEqual(ros.goals[0][:4], (3.0, -1.0, 0.4, 1.57))
+
+    def test_not_ready_without_localization(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        state = task.readiness(self._status(accepted=False))
+        self.assertFalse(state["ready"])
+        self.assertTrue(any("定位" in r for r in state["reasons"]))
+
+    def test_not_ready_with_low_fitness(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        state = task.readiness(self._status(fitness=MIN_FITNESS - 0.1))
+        self.assertFalse(state["ready"])
+
+    def test_not_ready_without_path(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        state = task.readiness(self._status(count=0))
+        self.assertFalse(state["ready"])
+        self.assertTrue(any("规划" in r for r in state["reasons"]))
+
+    def test_not_ready_with_stale_path(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        state = task.readiness(self._status(age=120, fresh=False))
+        self.assertFalse(state["ready"])
+        self.assertTrue(any("过期" in r for r in state["reasons"]))
+
+    def test_ready_when_all_conditions_met(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        state = task.readiness(self._status())
+        self.assertTrue(state["ready"], state["reasons"])
+
+    def test_execute_blocked_when_not_ready(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        result = task.execute(self._status(accepted=False))
+        self.assertFalse(result.ok)
+        self.assertIn("不能执行", result.message)
+
+    def test_execute_sends_action(self):
+        ros = FakeRos()
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"}), ros=ros))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        self.assertTrue(task.execute(self._status()).ok)
+        self.assertIn("nav_execute", ros.actions)
+
+    def test_stop_requires_replan(self):
+        ros = FakeRos()
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"}), ros=ros))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+
+        result = task.stop()
+        self.assertTrue(result.ok)
+        self.assertTrue(result.data["needs_replan"])
+        self.assertEqual(ros.stops, 1)
+
+        state = task.readiness(self._status())
+        self.assertFalse(state["ready"])
+        self.assertTrue(any("停止" in r for r in state["reasons"]))
+
+    def test_full_stop_terminates_nav(self):
+        runtime = FakeRuntime(running={"fastlio"})
+        task = NavigateTask(make_context(runtime=runtime))
+        task.start(project=self.project)
+        result = task.stop(full=True)
+        self.assertTrue(result.ok)
+        self.assertFalse(task.active)
+        self.assertIn("nav", runtime.stopped)
+
+
+class SpeedLimitTests(unittest.TestCase):
+    def test_rejects_out_of_range(self):
+        task = SpeedLimitTask(make_context())
+        self.assertFalse(task.set(0.01).ok)
+        self.assertFalse(task.set(5.0).ok)
+
+    def test_publishes_valid_limit(self):
+        ros = FakeRos()
+        task = SpeedLimitTask(make_context(ros=ros))
+        self.assertTrue(task.set(0.2).ok)
+        self.assertEqual(ros.speed_limits, [0.2])
+
+
+if __name__ == "__main__":
+    unittest.main()

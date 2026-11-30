@@ -49,18 +49,65 @@ class TaskError(Exception):
     """任务层的业务错误，会带上给用户看的中文说明。"""
 
 
+class RosPort(Protocol):
+    """任务层依赖的 ROS 能力。测试时用假实现替换。"""
+
+    def snapshot(self) -> dict[str, Any]: ...
+    def publish_initial_pose(self, x: float, y: float, z: float,
+                             yaw: float, frame_id: str = "map") -> bool: ...
+    def publish_goal(self, x: float, y: float, z: float,
+                     yaw: float, frame_id: str = "map") -> bool: ...
+    def publish_stop(self) -> bool: ...
+
+
 @dataclass
 class TaskContext:
-    """任务层可用的全部外部依赖。"""
+    """任务层可用的全部外部依赖。
+
+    runtime 管进程、ros 管话题。任务层不直接接触 subprocess 与 rclpy，
+    测试时把两者换成假实现即可完整验证状态机。
+    """
 
     runtime: RuntimePort
+    ros: Any = None                 # RosPort，离线测试可传假对象
     projects: Any = None            # ProjectStore
-    poses: Any = None               # PoseStore 工厂或当前实例
     clock: Callable[[], datetime] = datetime.now
     emit: Callable[[str, dict], None] = lambda event, payload: None
 
     def now_iso(self) -> str:
         return self.clock().isoformat(timespec="seconds")
+
+    # ── ROS 门面 ──────────────────────────────────────────
+    def ros_snapshot(self) -> dict[str, Any]:
+        return self.ros.snapshot() if self.ros is not None else {}
+
+    def publish_goal(self, x: float, y: float, z: float,
+                     yaw: float = 0.0, frame_id: str = "map") -> bool:
+        if self.ros is None:
+            return False
+        return bool(self.ros.publish_goal(x, y, z, yaw, frame_id))
+
+    def publish_initial_pose(self, x: float, y: float, z: float,
+                             yaw: float = 0.0, frame_id: str = "map") -> bool:
+        if self.ros is None:
+            return False
+        return bool(self.ros.publish_initial_pose(x, y, z, yaw, frame_id))
+
+    def publish_stop(self) -> bool:
+        if self.ros is None:
+            return False
+        return bool(self.ros.publish_stop())
+
+    def publish_action(self, action: str, payload: dict | None = None) -> bool:
+        """把动作转给旧工作台的动作通道（导航栈、控制器在那边监听）。"""
+        if self.ros is None or not hasattr(self.ros, "publish_action"):
+            return False
+        return bool(self.ros.publish_action(action, payload or {}))
+
+    def publish_speed_limit(self, limit: float) -> bool:
+        if self.ros is None or not hasattr(self.ros, "publish_speed_limit"):
+            return False
+        return bool(self.ros.publish_speed_limit(limit))
 
 
 class Task:
@@ -72,6 +119,9 @@ class Task:
 
     #: 进程名，用于 runtime 查询
     process_names: tuple[str, ...] = ()
+
+    #: 最长运行时间（秒）。None 表示不限制。超时后状态视为失效。
+    timeout: float | None = None
 
     def __init__(self, context: TaskContext):
         self.context = context
@@ -88,6 +138,17 @@ class Task:
     def last_error(self) -> str:
         return self._last_error
 
+    def elapsed(self) -> float | None:
+        if self._started_at is None:
+            return None
+        return (self.context.clock() - self._started_at).total_seconds()
+
+    def expired(self) -> bool:
+        if self.timeout is None:
+            return False
+        elapsed = self.elapsed()
+        return elapsed is not None and elapsed > self.timeout
+
     def status(self) -> dict[str, Any]:
         alive = any(self.context.runtime.running(n) for n in self.process_names)
         return {
@@ -95,6 +156,9 @@ class Task:
             "processes_alive": alive,
             "started_at": self._started_at.isoformat(timespec="seconds")
             if self._started_at else None,
+            "elapsed": round(self.elapsed(), 1) if self.elapsed() is not None else None,
+            "timeout": self.timeout,
+            "expired": self.expired(),
             "error": self._last_error,
         }
 

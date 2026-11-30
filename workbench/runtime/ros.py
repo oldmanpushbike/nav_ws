@@ -188,6 +188,9 @@ class RosBridge:
                 PoseWithCovarianceStamped, "/initialpose", 10)
             self._goal_pub = node.create_publisher(
                 PoseWithCovarianceStamped, "/web_goal", 10)
+            self._action_pub = node.create_publisher(String, "/nav_action", 10)
+            from std_msgs.msg import Float32
+            self._speed_pub = node.create_publisher(Float32, "/nav_speed_limit", 10)
 
             executor = SingleThreadedExecutor()
             executor.add_node(node)
@@ -377,6 +380,31 @@ class RosBridge:
             return True
         except Exception as exc:              # noqa: BLE001
             self._errors.append(f"发布位姿失败: {exc}")
+            return False
+
+    def publish_action(self, action: str, payload: dict | None = None) -> bool:
+        """把动作转给控制器。控制器订阅 /nav_action，消息为 JSON 字符串。"""
+        if self._node is None:
+            return False
+        try:
+            msg = String()
+            msg.data = json.dumps({"action": action, **(payload or {})},
+                                  ensure_ascii=False)
+            self._action_pub.publish(msg)
+            return True
+        except Exception as exc:              # noqa: BLE001
+            self._errors.append(f"发布动作失败: {exc}")
+            return False
+
+    def publish_speed_limit(self, limit: float) -> bool:
+        if self._node is None:
+            return False
+        try:
+            from std_msgs.msg import Float32
+            self._speed_pub.publish(Float32(data=float(limit)))
+            return True
+        except Exception as exc:              # noqa: BLE001
+            self._errors.append(f"发布限速失败: {exc}")
             return False
 
     def publish_stop(self) -> bool:

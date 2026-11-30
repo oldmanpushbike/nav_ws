@@ -115,6 +115,12 @@ class Project:
             return (self.root / "localization.pcd").is_file()
         return self.stage == "bundle" and self.localization_pcd() is not None
 
+    def poses_store(self):
+        """该项目的命名点位存储。延迟导入避免循环依赖。"""
+        from ..poses.store import PoseStore  # noqa: PLC0415
+
+        return PoseStore(self.poses_file, self.localization_pcd())
+
     def pcd_candidates(self) -> list[Path]:
         """当前阶段可供预览/处理的 PCD 文件。"""
         stage_dir = self.dir_for(self.stage) if not self.legacy else self.root
