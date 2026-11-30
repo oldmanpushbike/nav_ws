@@ -221,6 +221,23 @@
             <li><span>2</span>处理</li>
             <li><span>3</span>完成</li>
           </ol>
+          <!-- 入口分叉：新建 or 继续处理已有项目 -->
+          <div class="grouped mode-switch" id="mapping-mode">
+            <button class="mode-item selected" data-mapmode="new">
+              <svg class="icon" aria-hidden="true"><use href="#map" /></svg>
+              <span>新建地图</span>
+            </button>
+            <button class="mode-item" data-mapmode="continue">
+              <svg class="icon" aria-hidden="true"><use href="#grid" /></svg>
+              <span>处理已有</span>
+            </button>
+          </div>
+
+          <label class="setting-row grouped" for="mapping-project" id="mapping-project-row" hidden>
+            <span>选择项目</span>
+            <select id="mapping-project"></select>
+          </label>
+
           <div class="mapping-description">
             <h2 id="mapping-title">先记录周围的空间</h2>
             <p id="mapping-description">
@@ -562,6 +579,12 @@
       <p class="sheet-note" id="project-note">
         只列出已完成打包的地图才能用于导航。
       </p>
+      <div class="sheet-actions">
+        <button class="btn-full secondary" id="project-cancel">取消</button>
+        <button class="btn-full primary" id="project-load" disabled>
+          加载地图
+        </button>
+      </div>
     </dialog>
     <dialog id="alignment-dialog">
       <div class="sheet-header">
@@ -618,6 +641,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=8"></script>
+    <script type="module" src="app.js?v=9"></script>
   </body>
 </html>

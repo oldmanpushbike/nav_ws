@@ -138,8 +138,39 @@ function parsePcd(buffer) {
   return { positions: positions.subarray(0, written * 3), count: written };
 }
 
+/**
+ * 按高度分段着色。单一渐变在室内很难分辨地面与墙，用几段色带更直观：
+ * 地面偏暖灰 → 低处偏青 → 中部米色 → 高处淡蓝，接近常见点云软件的习惯。
+ */
+function heightColor(z, minZ, maxZ) {
+  const t = (z - minZ) / Math.max(maxZ - minZ, 1e-6);
+  // 色带：位置 / 颜色
+  const stops = [
+    [0.00, 0x7a8794], // 地面：深灰蓝
+    [0.10, 0x2f9e8f], // 地面附近：青绿
+    [0.35, 0xc9a86a], // 低墙：暖米
+    [0.65, 0xd8d2c4], // 中高：浅米
+    [1.00, 0x9fb6d4], // 天花板：淡蓝
+  ];
+  const clamped = Math.min(1, Math.max(0, t));
+  let lo = stops[0];
+  let hi = stops[stops.length - 1];
+  for (let i = 1; i < stops.length; i++) {
+    if (clamped <= stops[i][0]) {
+      lo = stops[i - 1];
+      hi = stops[i];
+      break;
+    }
+  }
+  const span = hi[0] - lo[0] || 1;
+  const k = (clamped - lo[0]) / span;
+  const a = new THREE.Color(lo[1]);
+  const b = new THREE.Color(hi[1]);
+  return a.lerp(b, k);
+}
+
 /** 由点云生成 THREE.Points。按高度着色，便于分辨地面与墙壁。 */
-function buildPoints(positions, count, { size, colorLow, colorHigh, opacity }) {
+function buildPoints(positions, count, { size, colorLow, colorHigh, opacity, heightBands }) {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
 
@@ -158,8 +189,13 @@ function buildPoints(positions, count, { size, colorLow, colorHigh, opacity }) {
   }
   const span = Math.max(maxZ - minZ, 1e-6);
   for (let i = 0; i < count; i++) {
-    const t = (positions[i * 3 + 2] - minZ) / span;
-    temp.copy(low).lerp(high, Math.min(1, Math.max(0, t)));
+    const z = positions[i * 3 + 2];
+    if (heightBands) {
+      temp.copy(heightColor(z, minZ, maxZ));
+    } else {
+      const t = (z - minZ) / span;
+      temp.copy(low).lerp(high, Math.min(1, Math.max(0, t)));
+    }
     colors[i * 3] = temp.r;
     colors[i * 3 + 1] = temp.g;
     colors[i * 3 + 2] = temp.b;
@@ -198,8 +234,16 @@ export class MapView3D {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xeef1f4);
 
+    // ROS 用 Z 向上，Three.js 默认 Y 向上。把数据挂在旋转过的根节点上，
+    // 所有点云/路径保持原始 ROS 坐标不变，只在这里转换一次。
+    // 旋转 -90° 绕 X：(x, y, z) → (x, z, -y)
+    this.root = new THREE.Group();
+    this.root.rotation.x = -Math.PI / 2;
+    this.scene.add(this.root);
+
     this.camera = new THREE.PerspectiveCamera(55, 1, 0.1, 2000);
-    this.camera.position.set(8, 8, 12);
+    this.camera.up.set(0, 0, 1);              // 相机以 Z 为上
+    this.camera.position.set(10, -14, 12);    // 斜俯视
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -208,11 +252,12 @@ export class MapView3D {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
-    this.controls.maxPolarAngle = Math.PI * 0.495; // 不穿到地面以下
+    this.controls.minDistance = 1;
+    this.controls.maxDistance = 200;
 
-    this.scene.add(new THREE.AmbientLight(0xffffff, 1.6));
-    const key = new THREE.DirectionalLight(0xffffff, 1.1);
-    key.position.set(6, 12, 8);
+    this.scene.add(new THREE.AmbientLight(0xffffff, 1.7));
+    const key = new THREE.DirectionalLight(0xffffff, 1.0);
+    key.position.set(8, -6, 14);
     this.scene.add(key);
 
     // 分组：各自独立开关，互不影响
@@ -224,7 +269,7 @@ export class MapView3D {
       path: new THREE.Group(),
       robot: new THREE.Group(),
     };
-    Object.values(this.groups).forEach((g) => this.scene.add(g));
+    Object.values(this.groups).forEach((g) => this.root.add(g));
 
     this._buildGroundPicker();
     this._buildRobot();
@@ -247,8 +292,10 @@ export class MapView3D {
   _buildGrid() {
     const size = 60;
     const divisions = 60;
+    // 旋转后的 root 里，水平面就是 XY 平面，GridHelper 默认躺在 XY 上
     const grid = new THREE.GridHelper(size, divisions, 0xc9d3dc, 0xe3e9ee);
-    grid.position.y = -0.01;
+    grid.rotation.x = Math.PI / 2;
+    grid.position.z = -0.01;
     this.groups.grid.add(grid);
     this.groups.grid.visible = false;
   }
@@ -256,34 +303,32 @@ export class MapView3D {
   _buildGroundPicker() {
     // 一个不可见的水平面，用于把屏幕点击反算成地图上的 (x, y)
     const geometry = new THREE.PlaneGeometry(2000, 2000);
-    const material = new THREE.MeshBasicMaterial({ visible: false });
+    const material = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
     this.groundPlane = new THREE.Mesh(geometry, material);
-    this.groundPlane.rotation.x = -Math.PI / 2;
-    this.scene.add(this.groundPlane);
+    this.root.add(this.groundPlane);   // 就在 ROS 的 XY 平面上，无需额外旋转
   }
 
   _buildRobot() {
+    // 长轴沿 X（机头方向），高 0.25 沿 Z
     const body = new THREE.Mesh(
-      new THREE.BoxGeometry(0.6, 0.25, 0.85),
+      new THREE.BoxGeometry(0.85, 0.6, 0.25),
       new THREE.MeshLambertMaterial({ color: 0x1d1d1f }),
     );
-    body.position.y = 0.18;
+    body.position.z = 0.18;
 
-    // 机头指向 +X，用一个小锥体标出来
     const nose = new THREE.Mesh(
       new THREE.ConeGeometry(0.14, 0.3, 12),
       new THREE.MeshLambertMaterial({ color: 0x007aff }),
     );
     nose.rotation.z = -Math.PI / 2;
-    nose.position.set(0.52, 0.18, 0);
+    nose.position.set(0.55, 0, 0.18);
 
     // 相机朝后，方便看清朝向
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.42, 0.5, 32),
       new THREE.MeshBasicMaterial({ color: 0x007aff, side: THREE.DoubleSide, transparent: true, opacity: 0.5 }),
     );
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.02;
+    ring.position.z = 0.02;
 
     this.robot = new THREE.Group();
     this.robot.add(body, nose, ring);
@@ -313,10 +358,11 @@ export class MapView3D {
     this._replaceGroup(this.groups.map, () => {
       if (!parsed || !parsed.count) return [];
       const points = buildPoints(parsed.positions, parsed.count, {
-        size: 0.045,
-        colorLow: 0x8b98a8,
-        colorHigh: 0xd8dee5,
+        size: 0.05,
+        colorLow: 0x7a8794,
+        colorHigh: 0xa8b8c8,
         opacity: 1,
+        heightBands: true,
       });
       return [points];
     });
@@ -448,8 +494,9 @@ export class MapView3D {
 
   /** 机器人位姿（map 系）。yaw 为弧度。 */
   setRobotPose(x, y, z, yaw) {
+    // ROS 系：yaw 绕 Z。机器人模型默认机头朝 +X，yaw=0 时方向一致。
     this.robot.position.set(x, y, Math.max(0, z - 0.35));
-    this.robot.rotation.y = -(yaw + Math.PI / 2);
+    this.robot.rotation.z = yaw;
     this.robot.visible = true;
   }
 
@@ -482,38 +529,43 @@ export class MapView3D {
   }
 
   // ── 视角 ──────────────────────────────────────────────
+  /** 把相机框到当前可见内容。ROS 系：Z 是高度。 */
   resetView() {
     const box = new THREE.Box3();
-    Object.values(this.groups).forEach((group) => {
-      if (group.visible) box.expandByObject(group);
-    });
+    this.groups.map.children.forEach((c) => box.expandByObject(c));
+    this.groups.compare.children.forEach((c) => box.expandByObject(c));
+
     if (box.isEmpty()) {
-      this.camera.position.set(8, 8, 12);
       this.controls.target.set(0, 0, 0);
+      this.camera.position.set(10, -14, 12);
     } else {
       const center = box.getCenter(new THREE.Vector3());
-      const size = box.getSize(new THREE.Vector3()).length();
+      const radius = Math.max(box.getSize(new THREE.Vector3()).length() * 0.6, 3);
       this.controls.target.copy(center);
+      // 斜上方 45°，看得见地面也能看清墙面
       this.camera.position.set(
-        center.x + size * 0.5,
-        center.y + size * 0.75,
-        center.z + size * 0.5,
+        center.x + radius * 0.8,
+        center.y - radius * 0.8,
+        center.z + radius * 0.9,
       );
     }
     this.controls.update();
   }
 
+  /** 俯视：沿 Z 轴向下看。 */
   topView() {
     const target = this.controls.target;
-    this.camera.position.set(target.x, target.y + 18, target.z + 0.01);
+    this.camera.up.set(0, 1, 0);
+    this.camera.position.set(target.x, target.y, target.z + 20);
     this.controls.update();
+    this.camera.up.set(0, 0, 1);
   }
 
   zoom(delta) {
-    const direction = new THREE.Vector3();
-    this.camera.getWorldDirection(direction);
-    const distance = Math.max(1, direction.length());
-    this.camera.position.addScaledVector(direction, delta * 4);
+    const offset = this.camera.position.clone().sub(this.controls.target);
+    const scale = delta > 0 ? 1 / 1.2 : 1.2;
+    offset.multiplyScalar(scale);
+    this.camera.position.copy(this.controls.target).add(offset);
     this.controls.update();
   }
 

@@ -1879,3 +1879,74 @@ body.map-fullscreen .map-fullscreen-hud {
   font-variant-numeric: tabular-nums;
 }
 .preview-info.warn { color: #b26a00; }
+
+/* 地图选择弹层底部按钮 */
+.sheet-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+.btn-full {
+  flex: 1;
+  padding: 13px 16px;
+  border: 0;
+  border-radius: 11px;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-full.primary {
+  background: var(--blue);
+  color: #fff;
+}
+.btn-full.primary:disabled {
+  background: #c9d2dc;
+  cursor: not-allowed;
+}
+.btn-full.secondary {
+  background: #fff;
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+/* 建图入口：新建 / 处理已有 */
+.mode-switch {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  background: #f0f0f3;
+  border-radius: 11px;
+  margin-bottom: 14px;
+}
+.mode-item {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--secondary);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.mode-item.selected {
+  background: #fff;
+  color: var(--text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+.mode-item .icon {
+  width: 16px;
+  height: 16px;
+}
+#mapping-project-row[hidden] {
+  display: none;
+}
+.project-list button.selected {
+  background: #f0f7ff;
+}

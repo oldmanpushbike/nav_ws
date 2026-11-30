@@ -88,6 +88,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 取当前选中的项目名（后端只认目录名）。 */
   /** 后端项目列表缓存，供选择器与各处查找。 */
   let projectCache = [];
+  /** 弹层里选中但尚未加载的项目名。 */
+  let pendingProject = "";
 
   async function refreshProjects() {
     if (!api) return projectCache;
@@ -121,6 +123,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 用后端数据渲染地图选择列表。 */
   function renderProjectList() {
+    renderMappingProjects();
     const host = $("#project-list");
     if (!host) return;
     host.innerHTML = "";
@@ -165,18 +168,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
           return toast("请先结束当前任务。");
         }
         if (!project.nav_ready) return toast("该地图还没有完成打包");
-        clearPreparation();
-        state.projectName = project.name;
-        state.mapName = project.name;
-        $("#current-map").textContent = project.name;
+        // 只记录选择，点「加载地图」才真正切换
+        pendingProject = project.name;
         $$("#project-list [data-project]").forEach((p) => {
+          p.classList.toggle("selected", p === button);
           p.querySelector(".project-check").hidden = p !== button;
         });
-        // 机器人位置由 rosbridge 提供，不再写死
-        $("#project-dialog").close();
-        renderNav();
-        loadPoses();
-        setStatus("地图已切换，需重新定位");
+        $("#project-load").disabled = false;
       };
       host.appendChild(button);
     });
@@ -428,6 +426,73 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       info.textContent = error.message;
     }
   }
+
+  // ── 建图入口：新建 / 处理已有 ─────────────────────────
+  let mappingMode = "new";
+
+  function renderMappingProjects() {
+    const select = $("#mapping-project");
+    if (!select) return;
+    const current = select.value;
+    select.innerHTML = "";
+    // 能继续处理的项目：新格式且未到 bundle 阶段，或已完成但想重做
+    const usable = projectCache.filter((p) => !p.legacy);
+    if (!usable.length) {
+      select.append(new Option("还没有可处理的项目", ""));
+      return;
+    }
+    usable.forEach((project) => {
+      const stageText = {
+        raw: "已录制",
+        prepared: "已预处理",
+        leveled: "已找平",
+        bundle: "已完成",
+      }[project.stage] || project.stage;
+      select.append(new Option(`${project.name} · ${stageText}`, project.name));
+    });
+    if (current && usable.some((p) => p.name === current)) select.value = current;
+  }
+
+  function setMappingMode(mode) {
+    mappingMode = mode;
+    $$("[data-mapmode]").forEach((b) => {
+      b.classList.toggle("selected", b.dataset.mapmode === mode);
+    });
+    const row = $("#mapping-project-row");
+    if (row) row.hidden = mode !== "continue";
+
+    // 切到「处理已有」时，把阶段对齐到所选项目
+    if (mode === "continue") {
+      renderMappingProjects();
+      const name = $("#mapping-project").value;
+      if (name) adoptProjectStage(name);
+    } else {
+      state.stage = 0;
+      state.mappingFile = "";
+      $("#mapping-name").textContent = "新建地图";
+    }
+    updateMapping();
+  }
+
+  /** 按项目已有阶段跳到对应步骤，避免重复处理。 */
+  function adoptProjectStage(name) {
+    const project = projectCache.find((p) => p.name === name);
+    if (!project) return;
+    state.projectName = project.name;
+    $("#mapping-name").textContent = project.name;
+    // raw=0 已录制待预处理 → 3；prepared=4；leveled=6；bundle=7
+    state.stage = { raw: 3, prepared: 4, leveled: 6, bundle: 7 }[project.stage] ?? 0;
+    state.mappingFile = project.pcd || "";
+    updateMapping();
+  }
+
+  $$("[data-mapmode]").forEach((button) => {
+    button.onclick = () => setMappingMode(button.dataset.mapmode);
+  });
+  $("#mapping-project").onchange = () => {
+    adoptProjectStage($("#mapping-project").value);
+    if ($("#preview-info").textContent !== "尚未加载") loadPreview();
+  };
 
   $("#preview-load").onclick = loadPreview;
   $("#preview-stage").onchange = () => {
@@ -1440,8 +1505,38 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   $("#map-picker").onclick = () => {
     if (state.running || state.busy || state.stopped)
       return toast("请先结束当前操作。");
-    refreshProjects().then(renderProjectList);
+    // 打开时把当前选中项也标出来
+    pendingProject = state.projectName;
+    refreshProjects().then(async () => {
+      renderProjectList();
+      $("#project-load").disabled = !pendingProject;
+    });
     $("#project-dialog").showModal();
+  };
+
+  $("#project-cancel").onclick = () => {
+    pendingProject = state.projectName;
+    $("#project-dialog").close();
+  };
+
+  $("#project-load").onclick = async () => {
+    if (!pendingProject) return;
+    const project = projectCache.find((p) => p.name === pendingProject);
+    if (!project || !project.nav_ready) {
+      return toast("该地图还没有完成打包");
+    }
+    clearPreparation();
+    state.projectName = project.name;
+    state.mapName = project.name;
+    $("#current-map").textContent = project.name;
+    $("#project-dialog").close();
+    renderNav();
+    setStatus("正在加载地图…");
+
+    // 加载地图 + 点位 + 规划层
+    await loadStaticMap();
+    await loadPoses();
+    setStatus(`已加载 ${project.name}，需重新定位`);
   };
   $("#save-pose").onclick = () => {
     if (!state.confirmed || state.stopped)
