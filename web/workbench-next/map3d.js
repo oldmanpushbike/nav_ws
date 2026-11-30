@@ -218,6 +218,7 @@ export class MapView3D {
     // 分组：各自独立开关，互不影响
     this.groups = {
       map: new THREE.Group(),
+      compare: new THREE.Group(),   // 处理前后的另一份点云，用于对比
       scan: new THREE.Group(),
       grid: new THREE.Group(),
       path: new THREE.Group(),

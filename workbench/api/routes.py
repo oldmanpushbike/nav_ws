@@ -158,6 +158,34 @@ class Api:
                            pcds=[p.name for p in project.pcd_candidates()],
                            poses=[p.to_dict() for p in project.poses_store().list()])
 
+    def project_pcd(self, project_name: str, stage: str = "auto") -> Response:
+        """返回项目某个阶段的 PCD，供 3D 预览。
+
+        stage 取 raw / prepared / leveled / bundle，或 auto 自动挑最靠后的。
+        建图时用它对比处理前后，比在文件系统里翻目录直观。
+        """
+        try:
+            project = self.projects.get(project_name)
+        except KeyError:
+            return Response.missing("项目")
+
+        if stage == "auto":
+            stage = project.stage
+        if stage not in ("raw", "prepared", "leveled", "bundle"):
+            return Response.bad(f"未知阶段: {stage}，应为 raw/prepared/leveled/bundle")
+        if project.legacy and stage != "bundle":
+            return Response.bad("旧格式项目只有打包结果，没有分阶段数据")
+
+        directory = project.root if project.legacy else project.dir_for(stage)
+        for name in ("localization.pcd", "prepared.pcd", "scans.pcd"):
+            candidate = directory / name
+            if candidate.is_file():
+                return Response.file(candidate)
+        found = sorted(directory.glob("*.pcd"))
+        if found:
+            return Response.file(found[0])
+        return Response.missing(f"{stage} 阶段的 PCD")
+
     def layers(self, project_name: str, max_points: int = 50000) -> Response:
         """读取项目的规划层（可通行/禁行/风险/占据）。
 

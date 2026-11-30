@@ -1858,3 +1858,24 @@ body.map-fullscreen .map-fullscreen-hud {
 .layer-dot.pre { background: #ff3b30; }
 .layer-dot.risk { background: #ffcc00; }
 .layer-dot.occ { background: #ff9500; }
+
+/* 建图：点云预览 */
+.preview-card { padding: 0; overflow: hidden; }
+.preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 16px 9px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.preview-info {
+  margin: 0;
+  padding: 9px 16px 11px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+.preview-info.warn { color: #b26a00; }

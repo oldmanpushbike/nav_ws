@@ -403,6 +403,65 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     return total;
   }
 
+  // ── 建图点云预览 ──────────────────────────────────────
+  const STAGE_ORDER = ["raw", "prepared", "leveled", "bundle"];
+
+  async function loadPreview() {
+    if (!LIVE || !api || !view3d) return;
+    const stage = $("#preview-stage").value;
+    const info = $("#preview-info");
+    info.className = "preview-info";
+    info.textContent = "加载中…";
+
+    try {
+      const project = await currentProject();
+      const parsed = await RosBridge.fetchPcd(
+        `/api/pcd?project=${encodeURIComponent(project)}&stage=${stage}`,
+      );
+      view3d.setStaticCloud(parsed);
+      view3d.resetView();
+
+      let text = `${stage} · ${parsed.count.toLocaleString()} 点`;
+
+      // 对比：加载上一阶段叠在一起看
+      if ($("#preview-compare").checked) {
+        const index = STAGE_ORDER.indexOf(stage);
+        if (index > 0) {
+          const previous = STAGE_ORDER[index - 1];
+          try {
+            const before = await RosBridge.fetchPcd(
+              `/api/pcd?project=${encodeURIComponent(project)}&stage=${previous}`,
+            );
+            view3d.setCompareCloud(before);
+            const delta = parsed.count - before.count;
+            const sign = delta >= 0 ? "+" : "";
+            text += `　对比 ${previous} ${before.count.toLocaleString()} 点` +
+                    `（${sign}${delta.toLocaleString()}）`;
+          } catch (error) {
+            text += `　对比 ${previous} 不可用`;
+          }
+        } else {
+          text += "　已是最早阶段，无法对比";
+        }
+      } else {
+        view3d.clearCompareCloud();
+      }
+
+      info.textContent = text;
+    } catch (error) {
+      info.className = "preview-info warn";
+      info.textContent = error.message;
+    }
+  }
+
+  $("#preview-load").onclick = loadPreview;
+  $("#preview-stage").onchange = () => {
+    if ($("#preview-info").textContent !== "尚未加载") loadPreview();
+  };
+  $("#preview-compare").onchange = () => {
+    if ($("#preview-info").textContent !== "尚未加载") loadPreview();
+  };
+
   // ── 规划层 ────────────────────────────────────────────
   const LAYER_IDS = ["traversable", "preblocked", "risk", "occupied"];
   let layersCache = null;
@@ -1211,9 +1270,18 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
   });
   syncFullscreenButton();
+  /** 视图模式：点云 / 栅格 / 叠加。控制 3D 视图里两组的可见性。 */
   function updateView() {
-    visible("#cloud-layer", state.view === "cloud");
-    visible("#grid-layer", state.view === "grid" || $("#overlay-grid").checked);
+    if (!view3d) return;
+    const mode = state.view || "cloud";
+    view3d.setGroupVisible("map", mode === "cloud" || mode === "both");
+    view3d.setGroupVisible("compare", true); // 对比点云独立控制
+    const gridWanted = mode === "grid" || mode === "both";
+    if (!gridWanted) {
+      view3d.setGroupVisible("grid", false);
+    } else {
+      applyLayers();
+    }
   }
   $$("[data-view]").forEach(
     (b) =>
@@ -1226,10 +1294,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         updateView();
       }),
   );
-  $("#show-scan").onchange = () =>
-    visible("#live-points", $("#show-scan").checked);
-  $("#show-trail").onchange = () =>
-  $("#overlay-grid").onchange = updateView;
+  $("#show-scan").onchange = () => {
+    if (view3d) view3d.setGroupVisible("scan", $("#show-scan").checked);
+  };
+  $("#show-trail").onchange = () => {
+    if (view3d) view3d.setGroupVisible("path", $("#show-trail").checked);
+  };
   function closeLayers() {
     visible("#layers-popover", false);
     $("#layers-button").setAttribute("aria-expanded", "false");
@@ -1387,12 +1457,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       "checking-ground",
       state.stage === 5 && state.scene === "map",
     );
-    visible(
-      "#grid-layer",
-      (state.stage >= 5 && state.scene === "map") ||
-        state.view === "grid" ||
-        $("#overlay-grid").checked,
-    );
+    // 找平阶段自动显示栅格，便于对照地面
+    if (view3d && state.scene === "map" && state.stage >= 5) {
+      view3d.setGroupVisible("grid", true);
+    }
     if (!state.stopped)
       setStatus(
         state.stage === 1

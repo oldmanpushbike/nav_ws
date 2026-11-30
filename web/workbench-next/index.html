@@ -238,13 +238,34 @@
               />已对照地图确认该平面是地面</label
             >
           </div>
+          <!-- 3D 预览：看一眼当前阶段的点云，处理前后可对比 -->
+          <div class="grouped preview-card" id="preview-card">
+            <div class="preview-head">
+              <span>点云预览</span>
+              <button class="link-button" id="preview-load">加载</button>
+            </div>
+            <label class="setting-row" for="preview-stage">
+              <span>阶段</span>
+              <select id="preview-stage">
+                <option value="raw">01 录制原始</option>
+                <option value="prepared">02 预处理</option>
+                <option value="leveled">03 找平</option>
+                <option value="bundle">04 导航包</option>
+              </select>
+            </label>
+            <label class="setting-row" for="preview-compare">
+              <span>对比上一阶段</span>
+              <input class="switch" type="checkbox" id="preview-compare" />
+            </label>
+            <p class="preview-info" id="preview-info">尚未加载</p>
+          </div>
+
           <button class="primary" id="mapping-action">
             <svg class="icon" aria-hidden="true"><use href="#map" /></svg
             >开始建图</button
           ><button class="secondary discard-map" id="discard-map" hidden>
             放弃本次地图
           </button>
-          <p class="demo-note">演示模式 · 不生成实际地图文件</p>
         </section>
         <button class="more-settings" id="settings-button">
           <svg class="icon" aria-hidden="true"><use href="#settings" /></svg

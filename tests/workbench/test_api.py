@@ -266,6 +266,44 @@ class NavigateApiTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
 
 
+class ProjectPcdApiTests(unittest.TestCase):
+    """分阶段 PCD 预览：建图时对比处理前后。"""
+
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build()
+        self.name = self.project.root.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_missing_project(self):
+        self.assertEqual(self.api.project_pcd("不存在").status, 404)
+
+    def test_missing_stage_file(self):
+        response = self.api.project_pcd(self.name, "raw")
+        self.assertEqual(response.status, 404)
+        self.assertIn("raw", response.payload["error"])
+
+    def test_rejects_unknown_stage(self):
+        response = self.api.project_pcd(self.name, "nonsense")
+        self.assertEqual(response.status, 400)
+        self.assertIn("未知阶段", response.payload["error"])
+
+    def test_serves_stage_file(self):
+        (self.project.raw_dir / "scans.pcd").write_bytes(b"# .PCD\nDATA ascii\n")
+        response = self.api.project_pcd(self.name, "raw")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.binary, b"# .PCD\nDATA ascii\n")
+
+    def test_auto_picks_current_stage(self):
+        (self.project.raw_dir / "scans.pcd").write_bytes(b"raw-data")
+        (self.project.bundle_dir / "localization.pcd").write_bytes(b"bundle-data")
+        self.project.mark_stage("bundle")
+        response = self.api.project_pcd(self.name, "auto")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.binary, b"bundle-data")
+
+
 class LayersApiTests(unittest.TestCase):
     """规划层读取：依赖打包产物，缺文件时给出可理解的错误。"""
 
