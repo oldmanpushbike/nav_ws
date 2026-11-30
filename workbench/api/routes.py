@@ -1,0 +1,371 @@
+"""API 路由：只做参数校验与分派，不含业务规则。
+
+所有写操作走 `/api/action`，读操作走 GET。这样前端只有一种写入方式，
+审计与限流也只需挂一处。
+
+本层职责边界：
+- 校验参数类型与范围（业务范围校验在任务层）
+- 把任务返回值翻译成 HTTP 状态码
+- 不直接碰 subprocess、rclpy、文件系统
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from ..tasks.base import TaskResult
+from ..tasks.mapping import LocalizeTask, MappingTask, SensorStack
+from ..tasks.navigate import NavigateTask, SpeedLimitTask
+from ..tasks.preprocess import PackageTask, PreprocessTask
+
+
+@dataclass
+class Response:
+    status: int
+    payload: dict
+
+    @classmethod
+    def ok(cls, **payload: Any) -> Response:
+        return cls(200, {"ok": True, **payload})
+
+    @classmethod
+    def bad(cls, message: str, **payload: Any) -> Response:
+        return cls(400, {"ok": False, "error": message, **payload})
+
+    @classmethod
+    def missing(cls, what: str) -> Response:
+        return cls(404, {"ok": False, "error": f"找不到{what}"})
+
+    @classmethod
+    def server_error(cls, message: str) -> Response:
+        return cls(500, {"ok": False, "error": message})
+
+    def body(self) -> bytes:
+        return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
+
+
+def _from_task(result: TaskResult) -> Response:
+    if result.ok:
+        return Response(200, result.to_dict())
+    return Response(400, result.to_dict())
+
+
+def _require(data: dict, *keys: str) -> str | None:
+    """返回第一个缺失的键名。"""
+    for key in keys:
+        if key not in data or data[key] in (None, ""):
+            return key
+    return None
+
+
+def _number(data: dict, key: str, default: float | None = None) -> float:
+    value = data.get(key, default)
+    if value is None:
+        raise ValueError(f"缺少参数 {key}")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"参数 {key} 应为数字，收到 {value!r}") from exc
+
+
+class Api:
+    """把 HTTP 请求映射到任务层。
+
+    所有依赖由构造注入，方便测试时不启动 ROS。
+    """
+
+    def __init__(self, context, projects, ground_factory: Callable[[Path], Any] | None = None):
+        self.context = context
+        self.projects = projects
+        self._ground_factory = ground_factory
+        self._sampler_cache: dict[str, Any] = {}
+
+        self.mapping = MappingTask(context, SensorStack(context))
+        self.localize = LocalizeTask(context, SensorStack(context))
+        self.navigate = NavigateTask(context)
+        self.preprocess = PreprocessTask(context)
+        self.package = PackageTask(context)
+        self.speed = SpeedLimitTask(context)
+
+        self.actions: dict[str, Callable[[dict], Response]] = {
+            "project_create": self._project_create,
+            "start": self._mapping_start,
+            "finish": self._mapping_finish,
+            "process": self._process,
+            "ground_propose": self._ground_propose,
+            "level": self._level,
+            "package": self._package,
+            "localize": self._localize_start,
+            "stop_localization": self._localize_stop,
+            "poses_list": lambda d: self.poses_list(str(d.get("project", ""))),
+            "pose_add": self._pose_add,
+            "pose_update": self._pose_update,
+            "pose_remove": self._pose_remove,
+            "pose_refine": self._pose_refine,
+            "start_nav": self._nav_start,
+            "nav_goal": self._nav_goal,
+            "nav_execute": self._nav_execute,
+            "nav_stop": self._nav_stop,
+            "nav_close": self._nav_close,
+            "nav_speed_limit": self._nav_speed,
+            "kill_all_services": self._kill_all,
+        }
+
+    # ── 读 ────────────────────────────────────────────────
+    def status(self) -> Response:
+        snapshot = self.context.ros_snapshot()
+        return Response.ok(
+            mode=self._mode(),
+            projects=self.projects.list(),
+            **snapshot,
+            tasks={
+                "mapping": self.mapping.status(),
+                "localization": self.localize.status(),
+                "navigation": self.navigate.status(),
+            },
+            readiness=self.navigate.readiness(snapshot),
+        )
+
+    def projects_list(self) -> Response:
+        return Response.ok(projects=self.projects.list())
+
+    def project_detail(self, name: str) -> Response:
+        try:
+            project = self.projects.get(name)
+        except KeyError:
+            return Response.missing("项目")
+        return Response.ok(project=project.summary(),
+                           pcds=[p.name for p in project.pcd_candidates()],
+                           poses=[p.to_dict() for p in project.poses_store().list()])
+
+    def poses_list(self, project_name: str) -> Response:
+        try:
+            project = self.projects.get(project_name)
+        except KeyError:
+            return Response.missing("项目")
+        store = project.poses_store()
+        return Response.ok(
+            poses=[p.to_dict() for p in store.list()],
+            stale=store.is_stale(),
+            radar_height=project.radar_height,
+            radar_height_source=project.radar_height_source,
+        )
+
+    # ── 写 ────────────────────────────────────────────────
+    def dispatch(self, action: str, data: dict) -> Response:
+        handler = self.actions.get(action)
+        if handler is None:
+            return Response.bad(f"未知操作: {action}")
+        try:
+            return handler(data)
+        except ValueError as exc:
+            return Response.bad(str(exc))
+        except KeyError as exc:
+            return Response.bad(f"找不到: {exc}")
+        except Exception as exc:              # noqa: BLE001 - 兜底，避免 500 裸奔
+            return Response.server_error(f"{type(exc).__name__}: {exc}")
+
+    def _mode(self) -> str:
+        if self.navigate.active:
+            return "navigating"
+        if self.localize.active:
+            return "localizing"
+        if self.mapping.active:
+            return "mapping"
+        return "idle"
+
+    # ── 项目 ──────────────────────────────────────────────
+    def _project_create(self, data: dict) -> Response:
+        name = str(data.get("name", "")).strip()
+        if not name:
+            return Response.bad("请填写项目名称")
+        project = self.projects.create(name)
+        return Response.ok(project=project.summary())
+
+    def _project_of(self, data: dict):
+        name = str(data.get("project", "")).strip()
+        if not name:
+            raise ValueError("缺少参数 project")
+        return self.projects.get(name)
+
+    # ── 建图 ──────────────────────────────────────────────
+    def _mapping_start(self, data: dict) -> Response:
+        return _from_task(self.mapping.start())
+
+    def _mapping_finish(self, data: dict) -> Response:
+        name = str(data.get("name", "")).strip()
+        if not name:
+            return Response.bad("请给这次建图起个名字")
+        return _from_task(self.mapping.finish(self.projects, name))
+
+    # ── 预处理 ────────────────────────────────────────────
+    def _process(self, data: dict) -> Response:
+        project = self._project_of(data)
+        voxel = _number(data, "voxel", 0.05)
+        return _from_task(self.preprocess.run(project, source=data.get("source"),
+                                              voxel=voxel))
+
+    def _ground_propose(self, data: dict) -> Response:
+        project = self._project_of(data)
+        return _from_task(self.preprocess.propose_ground(project,
+                                                         source=data.get("source")))
+
+    def _level(self, data: dict) -> Response:
+        project = self._project_of(data)
+        index = int(_number(data, "candidate", 0))
+        confirmed = data.get("confirmed")
+        if confirmed is not True:
+            return Response.bad("请先目视确认候选平面（confirmed 必须为 true）")
+        return _from_task(self.preprocess.level(project, index,
+                                                source=data.get("source")))
+
+    def _package(self, data: dict) -> Response:
+        project = self._project_of(data)
+        resolution = _number(data, "resolution", 0.3)
+        radius = _number(data, "robot_radius", 0.25)
+        return _from_task(self.package.run(project, resolution=resolution,
+                                           robot_radius=radius))
+
+    # ── 定位 ──────────────────────────────────────────────
+    def _localize_start(self, data: dict) -> Response:
+        project = self._project_of(data)
+        sampler = self._sampler(project)
+        initial = None
+        if data.get("manual_pose"):
+            manual = data["manual_pose"]
+            initial = dict(
+                x=_number(manual, "x"), y=_number(manual, "y"),
+                yaw=_number(manual, "yaw", 0.0),
+                roll=_number(manual, "roll", 0.0),
+                pitch=_number(manual, "pitch", 0.0),
+                z=_number(manual, "z", 0.0) if manual.get("z") is not None
+                else (sampler.resolve_z(float(manual["x"]), float(manual["y"]),
+                                        project.radar_height) if sampler else 0.0),
+            )
+        return _from_task(self.localize.start(
+            project=project,
+            backend=str(data.get("backend", "open3d")),
+            pose_id=str(data.get("pose_id") or "") or None,
+            initial_pose=initial,
+            ground_sampler=sampler,
+        ))
+
+    def _localize_stop(self, data: dict) -> Response:
+        return _from_task(self.localize.stop())
+
+    def _sampler(self, project):
+        pcd = project.localization_pcd()
+        if pcd is None:
+            return None
+        key = str(pcd)
+        if key in self._sampler_cache:
+            return self._sampler_cache[key]
+        if self._ground_factory is None:
+            return None
+        try:
+            sampler = self._ground_factory(pcd)
+        except Exception:                     # noqa: BLE001 - 采样失败不应阻塞定位启动
+            return None
+        self._sampler_cache[key] = sampler
+        return sampler
+
+    # ── 点位 ──────────────────────────────────────────────
+    def _pose_add(self, data: dict) -> Response:
+        project = self._project_of(data)
+        name = str(data.get("name", "")).strip()
+        if not name:
+            return Response.bad("请填写点位名称")
+        store = project.poses_store()
+        z = data.get("z")
+        pose = store.add(
+            name=name,
+            x=_number(data, "x"), y=_number(data, "y"),
+            z=float(z) if z is not None else float("nan"),
+            yaw=_number(data, "yaw", 0.0),
+            roll=_number(data, "roll", 0.0),
+            pitch=_number(data, "pitch", 0.0),
+            notes=str(data.get("notes", "")),
+        )
+        return Response.ok(pose=pose.to_dict())
+
+    def _pose_update(self, data: dict) -> Response:
+        project = self._project_of(data)
+        pose_id = str(data.get("id", "")).strip()
+        if not pose_id:
+            return Response.bad("缺少参数 id")
+        fields = {k: v for k, v in data.items()
+                  if k in ("name", "notes", "yaw", "roll", "pitch")}
+        if "x" in data:
+            fields["x"] = _number(data, "x")
+        if "y" in data:
+            fields["y"] = _number(data, "y")
+        if "z" in data and data["z"] is not None:
+            fields["z"] = _number(data, "z")
+        pose = project.poses_store().update(pose_id, **fields)
+        return Response.ok(pose=pose.to_dict())
+
+    def _pose_remove(self, data: dict) -> Response:
+        project = self._project_of(data)
+        pose_id = str(data.get("id", "")).strip()
+        if not pose_id:
+            return Response.bad("缺少参数 id")
+        project.poses_store().remove(pose_id)
+        return Response.ok(removed=pose_id)
+
+    def _pose_refine(self, data: dict) -> Response:
+        project = self._project_of(data)
+        pose_id = str(data.get("id", "")).strip()
+        if not pose_id:
+            return Response.bad("缺少参数 id")
+        status = self.context.ros_snapshot().get("localization") or {}
+        status["_ground_sampler"] = self._sampler(project)
+        return _from_task(self.localize.refine_pose(project, pose_id, status))
+
+    # ── 导航 ──────────────────────────────────────────────
+    def _nav_start(self, data: dict) -> Response:
+        project = self._project_of(data)
+        return _from_task(self.navigate.start(
+            project=project,
+            controller_mode=str(data.get("controller_mode", "unified")),
+        ))
+
+    def _nav_goal(self, data: dict) -> Response:
+        pose_id = data.get("pose_id")
+        if pose_id:
+            project = self._project_of(data)
+            try:
+                pose = project.poses_store().get(str(pose_id))
+            except KeyError:
+                return Response.missing("点位")
+            return _from_task(self.navigate.set_goal(pose.x, pose.y, pose.z,
+                                                     pose.yaw))
+        return _from_task(self.navigate.set_goal(
+            _number(data, "x"), _number(data, "y"),
+            _number(data, "z", 0.0), _number(data, "yaw", 0.0),
+        ))
+
+    def _nav_execute(self, data: dict) -> Response:
+        return _from_task(self.navigate.execute(self.context.ros_snapshot()))
+
+    def _nav_stop(self, data: dict) -> Response:
+        return _from_task(self.navigate.stop(full=False))
+
+    def _nav_close(self, data: dict) -> Response:
+        return _from_task(self.navigate.stop(full=True))
+
+    def _nav_speed(self, data: dict) -> Response:
+        return _from_task(self.speed.set(_number(data, "limit")))
+
+    # ── 全局 ──────────────────────────────────────────────
+    def _kill_all(self, data: dict) -> Response:
+        held = self.context.runtime.stop_all()
+        self.mapping._active = False
+        self.localize._active = False
+        self.navigate._active = False
+        if held:
+            return Response(200, {"ok": True, "message": "已停止，但端口仍被占用",
+                                  "held": held})
+        return Response.ok(message="所有服务已停止")

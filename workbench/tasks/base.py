@@ -40,7 +40,8 @@ class TaskResult:
     def to_dict(self) -> dict:
         payload: dict[str, Any] = {"ok": self.ok}
         if self.message:
-            payload["message"] = self.message
+            # 失败用 error，成功用 message：前端按 ok 分支取值即可
+            payload["error" if not self.ok else "message"] = self.message
         payload.update(self.data)
         return payload
 

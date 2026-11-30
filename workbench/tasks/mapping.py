@@ -129,11 +129,15 @@ class LocalizeTask(Task):
 
         initial = kwargs.get("initial_pose")
         pose_id = kwargs.get("pose_id")
+        sampler = kwargs.get("ground_sampler")
         if pose_id:
-            resolved = _resolve_pose(project, pose_id, kwargs.get("ground_sampler"))
+            resolved = _resolve_pose(project, pose_id, sampler)
             if not resolved.ok:
                 return resolved
             initial = resolved.data["pose"]
+        elif initial is None:
+            return TaskResult.failure(
+                "请选择启动方式：从固定点位启动，或在地图上指定位姿")
 
         result = self._stack.start(params_file=kwargs.get("params_file"))
         if not result.ok:

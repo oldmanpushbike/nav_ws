@@ -82,6 +82,9 @@ class Project:
 
     @property
     def poses_file(self) -> Path:
+        """点位文件位置。旧格式项目存在自己的根目录，不新建阶段目录。"""
+        if self.legacy:
+            return self.root / "poses.json"
         return self.bundle_dir / "poses.json"
 
     @property

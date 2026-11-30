@@ -1,0 +1,320 @@
+"""API 路由测试。用假依赖，不启动 HTTP 服务，也不启动 ROS。"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from workbench.api.routes import Api, Response
+from workbench.api.server import WorkbenchServer
+from workbench.maps.project import ProjectStore
+from workbench.tasks.base import TaskContext
+
+
+class FakeRuntime:
+    def __init__(self, running=None):
+        self.spawned = []
+        self.stopped = []
+        self._running = set(running or ())
+
+    def spawn(self, name, args, *, ports=()):
+        self.spawned.append(name)
+        self._running.add(name)
+
+    def stop(self, *names):
+        for name in names:
+            self.stopped.append(name)
+            self._running.discard(name)
+        return []
+
+    def running(self, name):
+        return name in self._running
+
+    def stop_all(self):
+        return self.stop(*self._running)
+
+    def snapshot(self):
+        return {}
+
+    def ros_ready(self):
+        return bool(self._running)
+
+
+class FakeRos:
+    def __init__(self, snapshot=None):
+        self._snapshot = snapshot or {}
+        self.goals = []
+        self.actions = []
+        self.stops = 0
+        self.speed_limits = []
+
+    def snapshot(self):
+        return self._snapshot
+
+    def publish_goal(self, x, y, z, yaw=0.0, frame_id="map"):
+        self.goals.append((x, y, z, yaw))
+        return True
+
+    def publish_initial_pose(self, *a, **k):
+        return True
+
+    def publish_stop(self):
+        self.stops += 1
+        return True
+
+    def publish_action(self, action, payload=None):
+        self.actions.append(action)
+        return True
+
+    def publish_speed_limit(self, limit):
+        self.speed_limits.append(limit)
+        return True
+
+
+def build(now=None, runtime=None, ros=None, with_pcd=False):
+    tmp = tempfile.TemporaryDirectory()
+    store = ProjectStore(Path(tmp.name))
+    project = store.create("测试项目")
+    if with_pcd:
+        (project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        project.mark_stage("bundle")
+
+    context = TaskContext(runtime=runtime or FakeRuntime(), ros=ros or FakeRos())
+    api = Api(context, store, ground_factory=None)
+    return api, store, project, tmp
+
+
+class StatusTests(unittest.TestCase):
+    def test_idle_status(self):
+        api, store, project, tmp = build()
+        try:
+            response = api.status()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.payload["mode"], "idle")
+            self.assertTrue(self.project_listed(response.payload["projects"]))
+        finally:
+            tmp.cleanup()
+
+    def test_mode_reflects_running_task(self):
+        api, store, project, tmp = build()
+        try:
+            api.mapping._active = True
+            self.assertEqual(api.status().payload["mode"], "mapping")
+            api.mapping._active = False
+            api.localize._active = True
+            self.assertEqual(api.status().payload["mode"], "localizing")
+            api.localize._active = False
+            api.navigate._active = True
+            self.assertEqual(api.status().payload["mode"], "navigating")
+        finally:
+            tmp.cleanup()
+
+    @staticmethod
+    def project_listed(projects):
+        return any(p["name"] == "测试项目" for p in projects)
+
+
+class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_unknown_action(self):
+        response = self.api.dispatch("nonsense", {})
+        self.assertEqual(response.status, 400)
+        self.assertIn("未知操作", response.payload["error"])
+
+    def test_project_create_requires_name(self):
+        self.assertEqual(self.api.dispatch("project_create", {}).status, 400)
+
+    def test_project_create_succeeds(self):
+        response = self.api.dispatch("project_create", {"name": "新项目"})
+        self.assertEqual(response.status, 200)
+        self.assertIn("新项目", response.payload["project"]["name"])
+
+    def test_missing_project_raises_400(self):
+        response = self.api.dispatch("package", {"project": "不存在"})
+        self.assertEqual(response.status, 400)
+
+    def test_mapping_finish_requires_name(self):
+        response = self.api.dispatch("finish", {"name": ""})
+        self.assertEqual(response.status, 400)
+
+    def test_level_requires_confirmation(self):
+        response = self.api.dispatch("level", {"project": self.project.root.name,
+                                               "candidate": 0})
+        self.assertEqual(response.status, 400)
+        self.assertIn("确认", response.payload["error"])
+
+    def test_numeric_validation(self):
+        response = self.api.dispatch("process", {"project": self.project.root.name,
+                                                 "voxel": "abc"})
+        self.assertEqual(response.status, 400)
+        self.assertIn("数字", response.payload["error"])
+
+
+class PoseApiTests(unittest.TestCase):
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build()
+        self.name = self.project.root.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_add_requires_name(self):
+        response = self.api.dispatch("pose_add", {"project": self.name, "x": 1, "y": 2})
+        self.assertEqual(response.status, 400)
+
+    def test_add_and_list(self):
+        added = self.api.dispatch("pose_add", {
+            "project": self.name, "name": "门厅", "x": 1.0, "y": 2.0, "yaw": 0.5,
+        })
+        self.assertEqual(added.status, 200)
+        pose_id = added.payload["pose"]["id"]
+
+        listed = self.api.dispatch("poses_list", {"project": self.name})
+        self.assertEqual(listed.status, 200)
+
+        detail = self.api.project_detail(self.name)
+        ids = [p["id"] for p in detail.payload["poses"]]
+        self.assertIn(pose_id, ids)
+
+    def test_update_and_remove(self):
+        added = self.api.dispatch("pose_add", {
+            "project": self.name, "name": "门厅", "x": 0, "y": 0,
+        })
+        pose_id = added.payload["pose"]["id"]
+
+        updated = self.api.dispatch("pose_update", {
+            "project": self.name, "id": pose_id, "name": "改过名",
+        })
+        self.assertEqual(updated.status, 200)
+        self.assertEqual(updated.payload["pose"]["name"], "改过名")
+
+        removed = self.api.dispatch("pose_remove", {
+            "project": self.name, "id": pose_id,
+        })
+        self.assertEqual(removed.status, 200)
+        self.assertEqual(self.project.poses_store().list(), [])
+
+    def test_refine_without_accepted_localization(self):
+        added = self.api.dispatch("pose_add", {
+            "project": self.name, "name": "门厅", "x": 0, "y": 0,
+        })
+        pose_id = added.payload["pose"]["id"]
+        response = self.api.dispatch("pose_refine", {
+            "project": self.name, "id": pose_id,
+        })
+        self.assertEqual(response.status, 400)
+        self.assertIn("未通过匹配", response.payload["error"])
+
+    def test_poses_list_reports_stale(self):
+        api, store, project, tmp = build()
+        try:
+            response = api.poses_list(project.root.name)
+            self.assertEqual(response.status, 200)
+            self.assertFalse(response.payload["stale"])
+        finally:
+            tmp.cleanup()
+
+
+class NavigateApiTests(unittest.TestCase):
+    def setUp(self):
+        self.ros = FakeRos()
+        self.api, self.store, self.project, self.tmp = build(with_pcd=True, ros=self.ros)
+        self.name = self.project.root.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_start_nav_requires_bundle(self):
+        empty = self.store.create("未打包")
+        response = self.api.dispatch("start_nav", {"project": empty.root.name})
+        self.assertEqual(response.status, 400)
+
+    def test_start_nav_then_goal(self):
+        started = self.api.dispatch("start_nav", {"project": self.name})
+        self.assertEqual(started.status, 200)
+
+        goal = self.api.dispatch("nav_goal", {
+            "x": 1.0, "y": 2.0, "z": 0.4, "yaw": 1.57,
+        })
+        self.assertEqual(goal.status, 200)
+        self.assertEqual(self.ros.goals[0][:4], (1.0, 2.0, 0.4, 1.57))
+
+    def test_execute_blocked_without_localization(self):
+        self.api.dispatch("start_nav", {"project": self.name})
+        self.api.dispatch("nav_goal", {"x": 1, "y": 2})
+        response = self.api.dispatch("nav_execute", {})
+        self.assertEqual(response.status, 400)
+        self.assertIn("不能执行", response.payload["error"])
+
+    def test_speed_limit_validation(self):
+        self.assertEqual(self.api.dispatch("nav_speed_limit", {"limit": 9}).status, 400)
+        self.assertEqual(self.api.dispatch("nav_speed_limit", {"limit": 0.2}).status, 200)
+        self.assertEqual(self.ros.speed_limits, [0.2])
+
+    def test_kill_all_stops_everything(self):
+        self.api.dispatch("start_nav", {"project": self.name})
+        response = self.api.dispatch("kill_all_services", {})
+        self.assertEqual(response.status, 200)
+
+
+class HttpRoutingTests(unittest.TestCase):
+    """WorkbenchServer 的路径分派，不真正监听端口。"""
+
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build()
+        self.server = WorkbenchServer(self.api, port=0)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_status_path(self):
+        response = self.server.handle_get("/api/status", {})
+        self.assertEqual(response.status, 200)
+
+    def test_projects_list_path(self):
+        self.assertEqual(self.server.handle_get("/api/projects", {}).status, 200)
+
+    def test_project_detail_path(self):
+        response = self.server.handle_get(f"/api/projects/{self.project.root.name}", {})
+        self.assertEqual(response.status, 200)
+
+    def test_unknown_get_path(self):
+        self.assertEqual(self.server.handle_get("/api/nope", {}).status, 404)
+
+    def test_post_requires_action(self):
+        response = self.server.handle_post("/api/action", b"{}")
+        self.assertEqual(response.status, 400)
+
+    def test_post_bad_json(self):
+        response = self.server.handle_post("/api/action", b"{oops")
+        self.assertEqual(response.status, 400)
+        self.assertIn("JSON", response.payload["error"])
+
+    def test_post_oversized_body(self):
+        big = b'{"action":"' + b"x" * (1 << 20) + b'"}'
+        self.assertEqual(self.server.handle_post("/api/action", big).status, 400)
+
+    def test_post_dispatches_action(self):
+        body = b'{"action":"project_create","name":"HTTP \xe9\xa1\xb9\xe7\x9b\xae"}'
+        response = self.server.handle_post("/api/action", body)
+        self.assertEqual(response.status, 200)
+
+    def test_response_body_is_json(self):
+        response = Response.ok(value=1)
+        self.assertEqual(json.loads(response.body()), {"ok": True, "value": 1})
+
+
+import json  # noqa: E402 - 仅 HttpRoutingTests 用到
+
+
+if __name__ == "__main__":
+    unittest.main()

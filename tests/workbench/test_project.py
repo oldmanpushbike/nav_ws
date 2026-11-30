@@ -124,6 +124,38 @@ class LegacyCompatTests(unittest.TestCase):
                 self.assertEqual(project.stage, stage)
 
 
+class PosesPathTests(unittest.TestCase):
+    """点位文件位置：新项目在 04_bundle，旧项目在自己的根目录。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = ProjectStore(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_new_project_poses_in_bundle(self):
+        project = self.store.create("门厅")
+        self.assertEqual(project.poses_file.parent, project.bundle_dir)
+
+    def test_legacy_project_poses_at_root(self):
+        legacy = self.root / "bundle_20260101_000000_000000"
+        legacy.mkdir()
+        (legacy / "localization.pcd").write_bytes(b"x")
+        project = self.store.get(legacy.name)
+        self.assertEqual(project.poses_file, legacy / "poses.json")
+
+    def test_legacy_poses_store_does_not_create_subdirs(self):
+        legacy = self.root / "bundle_20260101_000000_000001"
+        legacy.mkdir()
+        (legacy / "localization.pcd").write_bytes(b"x")
+        project = self.store.get(legacy.name)
+        project.poses_store().add("门厅", x=0, y=0)
+        self.assertTrue((legacy / "poses.json").is_file())
+        self.assertFalse((legacy / "04_bundle").exists())
+
+
 class ReadinessTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

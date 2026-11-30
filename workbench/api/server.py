@@ -1,0 +1,162 @@
+"""HTTP 服务：把 Api 挂到端口上。
+
+只负责 HTTP 细节（路径解析、JSON 编解码、静态文件、关闭），
+业务全部在 Api 里。可以脱离这个文件单测 Api。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .routes import Api, Response
+
+#: 允许的请求体上限。动作都是小 JSON，超过这个多半是误用。
+MAX_BODY = 1 << 20
+
+
+class WorkbenchServer:
+    """把 Api 跑在一个独立端口上。"""
+
+    def __init__(self, api: Api, *, static_dir: Path | None = None,
+                 host: str = "0.0.0.0", port: int = 8091):
+        self.api = api
+        self.static_dir = Path(static_dir) if static_dir else None
+        self.host = host
+        self.port = port
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    # ── 生命周期 ──────────────────────────────────────────
+    def start(self) -> None:
+        handler = _make_handler(self)
+        self._server = ThreadingHTTPServer((self.host, self.port), handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        name="workbench-http", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None
+
+    def address(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    # ── 请求处理 ──────────────────────────────────────────
+    def handle_get(self, path: str, query: dict[str, list[str]]) -> Response:
+        if path in ("/api/status", "/api/status/"):
+            return self.api.status()
+        if path in ("/api/projects", "/api/projects/"):
+            return self.api.projects_list()
+        if path.startswith("/api/projects/"):
+            name = path[len("/api/projects/"):].strip("/")
+            return self.api.project_detail(name)
+        if path in ("/api/poses", "/api/poses/"):
+            project = (query.get("project") or [""])[0]
+            return self.api.poses_list(project)
+        return Response(404, {"ok": False, "error": f"未知路径: {path}"})
+
+    def handle_post(self, path: str, body: bytes) -> Response:
+        if path not in ("/api/action", "/api/action/"):
+            return Response(404, {"ok": False, "error": f"未知路径: {path}"})
+        if len(body) > MAX_BODY:
+            return Response(400, {"ok": False, "error": "请求体过大"})
+        try:
+            data = json.loads(body or b"{}")
+        except json.JSONDecodeError as exc:
+            return Response(400, {"ok": False, "error": f"JSON 解析失败: {exc}"})
+        if not isinstance(data, dict):
+            return Response(400, {"ok": False, "error": "请求体应为 JSON 对象"})
+        action = str(data.get("action", "")).strip()
+        if not action:
+            return Response(400, {"ok": False, "error": "缺少 action"})
+        return self.api.dispatch(action, data)
+
+
+def _make_handler(server: WorkbenchServer):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "Go2WWorkbench/1.0"
+
+        def log_message(self, fmt, *args):     # noqa: A003 - 基类签名
+            return                              # 静默，避免刷屏
+
+        def _send(self, response: Response) -> None:
+            body = response.body()
+            self.send_response(response.status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _static(self, path: str) -> bool:
+            root = server.static_dir
+            if root is None:
+                return False
+            relative = "index.html" if path in ("/", "") else path.lstrip("/")
+            candidate = (root / relative).resolve()
+            try:
+                candidate.relative_to(root.resolve())
+            except ValueError:
+                return False                # 路径穿越
+            if not candidate.is_file():
+                return False
+            suffix = candidate.suffix.lower()
+            content_type = {
+                ".html": "text/html; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
+                ".js": "text/javascript; charset=utf-8",
+                ".json": "application/json; charset=utf-8",
+                ".svg": "image/svg+xml",
+                ".png": "image/png",
+                ".ico": "image/x-icon",
+            }.get(suffix, "application/octet-stream")
+            payload = candidate.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+            return True
+
+        def do_GET(self):                   # noqa: N802 - 基类命名
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path.startswith("/api/"):
+                self._send(server.handle_get(path, parse_qs(parsed.query)))
+                return
+            if not self._static(path):
+                self._send(Response(404, {"ok": False, "error": "未找到"}))
+
+        def do_POST(self):                  # noqa: N802
+            parsed = urlparse(self.path)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            body = self.rfile.read(length) if 0 < length <= MAX_BODY else b""
+            self._send(server.handle_post(parsed.path, body))
+
+    return Handler
+
+
+def serve(api: Api, *, static_dir: Path | None = None,
+          host: str = "0.0.0.0", port: int = 8091) -> WorkbenchServer:
+    server = WorkbenchServer(api, static_dir=static_dir, host=host, port=port)
+    server.start()
+    return server
