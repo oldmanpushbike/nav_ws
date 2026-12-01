@@ -244,16 +244,18 @@
               开始后，遥控机器人缓慢经过需要建图的区域。
             </p>
           </div>
-          <div id="ground-choice" class="ground-choice" hidden>
-            <label for="ground-candidate">地面候选</label
-            ><select id="ground-candidate">
-              <option value="0">候选 1 · 近水平（演示）</option></select
-            ><label class="ground-confirm"
-              ><input
-                id="ground-confirm"
-                type="checkbox"
-              />已对照地图确认该平面是地面</label
-            >
+          <div id="ground-choice" class="ground-choice grouped" hidden>
+            <label class="setting-row" for="ground-candidate">
+              <span class="layer-key"><i class="layer-dot trav"></i>地面候选</span>
+              <select id="ground-candidate"></select>
+            </label>
+            <label class="setting-row" for="ground-confirm">
+              <span>已对照地图确认该平面是地面</span>
+              <input class="switch" type="checkbox" id="ground-confirm" />
+            </label>
+            <p class="preview-info" id="ground-info">
+              候选平面可能是桌面或天花板，请对照 3D 视图中的绿色平面目视确认。
+            </p>
           </div>
           <!-- 3D 预览：看一眼当前阶段的点云，处理前后可对比 -->
           <div class="grouped preview-card" id="preview-card">
@@ -280,9 +282,11 @@
           <button class="primary" id="mapping-action">
             <svg class="icon" aria-hidden="true"><use href="#map" /></svg
             >开始建图</button
-          ><button class="secondary discard-map" id="discard-map" hidden>
-            放弃本次地图
-          </button>
+          >
+          <div class="btn-pair" id="pending-actions" hidden>
+            <button class="primary" id="keep-map">保留地图</button>
+            <button class="secondary discard-map" id="discard-map">放弃</button>
+          </div>
         </section>
         <button class="more-settings" id="settings-button">
           <svg class="icon" aria-hidden="true"><use href="#settings" /></svg
@@ -472,6 +476,24 @@
       <p class="sheet-note option-note">
         指定起点时使用手动定位方式；切换方式前需结束当前定位。
       </p>
+
+      <!-- 服务监测：进程、端口、定位状态、遥测 -->
+      <div class="settings-group grouped">
+        <div class="popover-subtitle">服务状态</div>
+        <div class="status-grid" id="service-status">
+          <p class="empty-hint">读取中…</p>
+        </div>
+      </div>
+
+      <div class="settings-group grouped">
+        <div class="popover-subtitle">遥测</div>
+        <pre class="telemetry-box" id="telemetry-box">等待里程计</pre>
+      </div>
+
+      <details class="settings-group grouped">
+        <summary class="popover-subtitle">服务日志</summary>
+        <pre class="log-box" id="log-box">暂无日志</pre>
+      </details>
       <div class="settings-group grouped">
         <div class="setting-row">
           <label for="speed">速度上限</label
@@ -641,6 +663,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=9"></script>
+    <script type="module" src="app.js?v=10"></script>
   </body>
 </html>

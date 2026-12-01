@@ -494,6 +494,42 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if ($("#preview-info").textContent !== "尚未加载") loadPreview();
   };
 
+  // ── 地面候选高亮 ──────────────────────────────────────
+  let groundCandidates = [];
+
+  /** 把选中的候选平面画成绿色，便于目视确认是不是地面。 */
+  function showGroundCandidate() {
+    if (!view3d) return;
+    const index = Number($("#ground-candidate").value);
+    const candidate = groundCandidates[index];
+    if (!candidate || !candidate.points) {
+      view3d.setGroundCandidate(null);
+      return;
+    }
+    view3d.setGroundCandidate(candidate.points);
+    const info = $("#ground-info");
+    if (info) {
+      info.textContent =
+        `候选 ${index + 1}：高度 ${Number(candidate.height).toFixed(2)} m · ` +
+        `倾角 ${Number(candidate.tilt).toFixed(1)}° · ` +
+        `${Number(candidate.count).toLocaleString()} 点`;
+    }
+  }
+
+  $("#ground-candidate").onchange = showGroundCandidate;
+
+  // ── keep / discard ────────────────────────────────────
+  $("#keep-map").onclick = async () => {
+    if (!api) return;
+    try {
+      await api.action("keep", { project: state.projectName });
+      toast("已保留");
+      $("#pending-actions").hidden = true;
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+
   $("#preview-load").onclick = loadPreview;
   $("#preview-stage").onchange = () => {
     if ($("#preview-info").textContent !== "尚未加载") loadPreview();
@@ -1322,6 +1358,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         $("#alignment-confirm").checked = false;
         $("#alignment-start").disabled = false;
       }
+      renderServiceStatus(snapshot);
+      renderTelemetry(snapshot);
+
       const readiness = snapshot.readiness || {};
       if (!readiness.ready && state.pathReady) {
         // 后端说路径不再有效（过期或停止），本地同步收回
@@ -1340,6 +1379,100 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (pollTimer) return;
     pollTimer = setInterval(pollStatus, 1000);
     pollStatus();
+  }
+
+  // ── 服务监测与遥测 ────────────────────────────────────
+  function renderServiceStatus(snapshot) {
+    const host = $("#service-status");
+    if (!host) return;
+    const chips = [];
+
+    // 定位
+    const loc = snapshot.localization || {};
+    const accepted = Boolean(loc.accepted);
+    chips.push({
+      text: accepted
+        ? `定位已接受 ${Number(loc.fitness || 0).toFixed(2)}`
+        : loc.fitness
+          ? `定位未通过 ${Number(loc.fitness).toFixed(2)}`
+          : "定位未启动",
+      up: accepted,
+    });
+
+    // 端口
+    Object.entries(snapshot.services || {}).forEach(([name, state]) => {
+      const listening = String(state).startsWith("listening");
+      chips.push({ text: `${name}${listening ? " ✓" : " ✗"}`, up: listening });
+    });
+
+    // 进程
+    Object.entries(snapshot.processes || {}).forEach(([name, info]) => {
+      const running = info.returncode === null;
+      chips.push({
+        text: `${name}${running ? ` pid ${info.pid}` : " 已退出"}`,
+        up: running,
+      });
+    });
+
+    // 点云频率
+    const cloud = snapshot.cloud || {};
+    if (cloud.count) {
+      chips.push({
+        text: `点云 ${cloud.count} 点 · ${cloud.hz || 0} Hz`,
+        up: Boolean(cloud.fresh),
+      });
+    }
+
+    host.innerHTML = "";
+    if (!chips.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-hint";
+      empty.textContent = "没有可显示的服务";
+      host.appendChild(empty);
+      return;
+    }
+    chips.forEach((chip) => {
+      const span = document.createElement("span");
+      span.className = "status-chip" + (chip.up ? " up" : " down");
+      span.textContent = chip.text;
+      host.appendChild(span);
+    });
+  }
+
+  function renderTelemetry(snapshot) {
+    const box = $("#telemetry-box");
+    if (!box) return;
+    const pose = snapshot.odometry || {};
+    const cloud = snapshot.cloud || {};
+    const traj = snapshot.trajectory || [];
+    const lines = [];
+    if (pose.x !== undefined) {
+      lines.push(`位置  x ${Number(pose.x).toFixed(2)}  y ${Number(pose.y).toFixed(2)}  ` +
+                 `z ${Number(pose.z).toFixed(2)}`);
+      lines.push(`朝向  ${(Number(pose.yaw) * 180 / Math.PI).toFixed(1)}°`);
+      lines.push(`里程计  ${pose.fresh ? "更新正常" : "已中断"}` +
+                 (pose.age != null ? `（${pose.age}s 前）` : ""));
+    } else {
+      lines.push("等待 /Odometry");
+    }
+    lines.push(`点云  ${cloud.count || 0} 点 · ${cloud.hz || 0} Hz` +
+               (cloud.fresh ? "" : "（未更新）"));
+    lines.push(`轨迹  ${traj.length} 个点`);
+    box.textContent = lines.join("\n");
+  }
+
+  function renderLogs(snapshot) {
+    const box = $("#log-box");
+    if (!box) return;
+    const logs = snapshot.logs || {};
+    const names = Object.keys(logs);
+    if (!names.length) {
+      box.textContent = "暂无日志";
+      return;
+    }
+    box.textContent = names
+      .map((name) => `--- ${name} ---\n${logs[name]}`)
+      .join("\n\n");
   }
 
   // ── 地图全屏预览 ──────────────────────────────────────
@@ -1467,7 +1600,16 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     $("#show-local").checked = false;
     updateLocal();
   };
-  $("#settings-button").onclick = () => $("#settings-dialog").showModal();
+  $("#settings-button").onclick = async () => {
+    $("#settings-dialog").showModal();
+    // 打开时立刻刷一次，不用等下一个轮询周期
+    if (!api) return;
+    try {
+      renderLogs(await api.status());
+    } catch (error) {
+      console.info("[workbench] 日志读取失败", error);
+    }
+  };
   $("#speed").oninput = () => {
     $("#speed-value").textContent = Number($("#speed").value).toFixed(2);
     estimate();
@@ -1687,10 +1829,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         break;
       case "ground_propose": {
         const candidates = (result && result.candidates) || [];
+        groundCandidates = candidates;
         fillGroundCandidates(candidates);
         state.candidateReady = candidates.length > 0;
         state.stage = 5;
         $("#ground-confirm").checked = false;
+        showGroundCandidate();
         break;
       }
       case "level":
@@ -1729,8 +1873,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
   $("#ground-confirm").onchange = updateMapping;
   $("#discard-map").onclick = async () => {
-    if (state.busy || state.stopped) return;
-    await mappingStep("discard", {}, "放弃待定地图…", 0);
+    if (state.busy || state.stopped || !api) return;
+    if (!window.confirm("放弃会删除本次录制的地图，确认？")) return;
+    try {
+      await api.action("discard", { project: state.projectName });
+      $("#pending-actions").hidden = true;
+      state.stage = 0;
+      updateMapping();
+      toast("已放弃");
+    } catch (error) {
+      toast(error.message);
+    }
   };
   $("#mapping-action").onclick = async () => {
     if (state.stopped || state.busy) return;
