@@ -170,6 +170,45 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNotNone(snap["odometry"])
         self.assertTrue(snap["localization"]["accepted"])
 
+    def test_snapshot_with_cloud_does_not_deadlock(self):
+        """曾经在这里死锁：snapshot 持锁时调用 cloud_hz()，而它也要拿锁。
+
+        改成 RLock 并拆出 _cloud_hz_locked 后才正常。用线程 + 超时守住。
+        """
+        import threading
+
+        for _ in range(5):
+            self.bridge._on_cloud(make_cloud_msg(width=100))
+        done = threading.Event()
+        holder = {}
+
+        def run():
+            holder["snap"] = self.bridge.snapshot()
+            done.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.assertTrue(done.wait(timeout=3.0), "snapshot 超时，疑似死锁")
+        self.assertIn("hz", holder["snap"]["cloud"])
+
+    def test_cloud_hz_computed(self):
+        self.bridge._on_cloud(make_cloud_msg())
+        self.bridge._on_cloud(make_cloud_msg())
+        self.assertGreaterEqual(self.bridge.cloud_hz(), 0.0)
+
+    def test_trajectory_accumulates(self):
+        self.bridge._on_odometry(make_odometry_msg(x=0, y=0))
+        self.bridge._on_odometry(make_odometry_msg(x=1, y=0))   # 位移 > 0.05
+        self.bridge._on_odometry(make_odometry_msg(x=1.01, y=0))  # 太小，忽略
+        traj = self.bridge.trajectory()
+        self.assertEqual(len(traj), 2)
+
+    def test_clear_trajectory(self):
+        self.bridge._on_odometry(make_odometry_msg(x=0, y=0))
+        self.bridge._on_odometry(make_odometry_msg(x=1, y=0))
+        self.bridge.clear_trajectory()
+        self.assertEqual(self.bridge.trajectory(), [])
+
     def test_snapshot_reports_age(self):
         self.bridge._on_odometry(make_odometry_msg())
         self.bridge.odometry.received_at -= 5.0

@@ -34,6 +34,12 @@ class FakeRuntime:
     def running(self, name):
         return name in self._running
 
+    def names(self):
+        return sorted(self._running)
+
+    def pid(self, name):
+        return 1000 + len(name) if name in self._running else None
+
     def stop_all(self):
         return self.stop(*self._running)
 

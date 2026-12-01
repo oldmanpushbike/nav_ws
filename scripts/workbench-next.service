@@ -1,0 +1,16 @@
+[Unit]
+Description=Go2-W 工作台后端（新）
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pc/go2w_nav_ws
+Environment=NO_ROS=1
+Environment=PORT=8091
+Environment=HOST=0.0.0.0
+ExecStart=/bin/bash scripts/start_workbench_next.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

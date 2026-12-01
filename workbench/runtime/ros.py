@@ -127,7 +127,9 @@ class RosBridge:
 
     def __init__(self, node_name: str = "workbench_ros_bridge",
                  *, autostart: bool = True):
-        self._lock = threading.Lock()
+        # 用可重入锁：snapshot() 持锁时还会调用同类方法，
+        # 普通 Lock 会直接死锁（已经踩过两次）。
+        self._lock = threading.RLock()
         self._node: Any = None
         self._executor: Any = None
         self._thread: threading.Thread | None = None
@@ -142,6 +144,13 @@ class RosBridge:
 
         self._odometry_sample: OdometrySample | None = None
         self._path_sample: PathSample | None = None
+
+        # 轨迹：保留最近 N 个位姿，供前端画线
+        self._trajectory: list[tuple[float, float, float]] = []
+        self.max_trajectory = 2000
+
+        # 点云到达频率估算
+        self._cloud_times: list[float] = []
 
         self._node_name = node_name
         if autostart:
@@ -230,6 +239,16 @@ class RosBridge:
             self.odometry.received_at = self._stamp()
             self.odometry.count += 1
 
+            # 累积轨迹，位移太小就跳过，避免无意义的点
+            if not self._trajectory:
+                self._trajectory.append((sample.x, sample.y, sample.z))
+            else:
+                last = self._trajectory[-1]
+                if math.hypot(sample.x - last[0], sample.y - last[1]) > 0.05:
+                    self._trajectory.append((sample.x, sample.y, sample.z))
+                    if len(self._trajectory) > self.max_trajectory:
+                        self._trajectory = self._trajectory[-self.max_trajectory:]
+
     def _on_cloud(self, msg: Any) -> None:
         sample = CloudSample(
             width=int(msg.width), height=int(msg.height),
@@ -240,6 +259,11 @@ class RosBridge:
             self.cloud.payload = sample
             self.cloud.received_at = self._stamp()
             self.cloud.count += 1
+            now = time.monotonic()
+            self._cloud_times.append(now)
+            # 只保留最近 2 秒的样本算频率
+            cutoff = now - 2.0
+            self._cloud_times = [t for t in self._cloud_times if t >= cutoff]
 
     def _on_localization(self, msg: Any) -> None:
         payload: Any = msg.data
@@ -290,6 +314,25 @@ class RosBridge:
         with self._lock:
             return self._path_sample
 
+    def trajectory(self) -> list[list[float]]:
+        with self._lock:
+            return [list(p) for p in self._trajectory]
+
+    def cloud_hz(self) -> float:
+        with self._lock:
+            return self._cloud_hz_locked()
+
+    def _cloud_hz_locked(self) -> float:
+        times = list(self._cloud_times)
+        if len(times) < 2:
+            return 0.0
+        span = times[-1] - times[0]
+        return round((len(times) - 1) / span, 1) if span > 0 else 0.0
+
+    def clear_trajectory(self) -> None:
+        with self._lock:
+            self._trajectory = []
+
     def localization(self) -> dict:
         with self._lock:
             return self._localization_locked()
@@ -324,6 +367,7 @@ class RosBridge:
             odom_age = self.odometry.age(now)
             cloud_age = cloud.age(now)
             path_age = self.planned_path.age(now)
+            hz = self._cloud_hz_locked()
             return {
                 "ros_available": _ROS_AVAILABLE,
                 "ros_running": self._node is not None,
@@ -340,7 +384,9 @@ class RosBridge:
                     "frame_id": cloud.payload.frame_id if cloud.payload else "",
                     "fresh": cloud.fresh(now=now),
                     "age": None if cloud_age is None else round(cloud_age, 3),
+                    "hz": hz,
                 },
+                "trajectory": [list(p) for p in self._trajectory],
                 "localization": self._localization_locked(),
                 "controller": self._controller_locked(),
                 "path": None if path is None else {

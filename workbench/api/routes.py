@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -58,6 +59,34 @@ class Response:
         if self.binary is not None:
             return self.binary
         return json.dumps(self.payload, ensure_ascii=False).encode("utf-8")
+
+
+def _port_health() -> dict[str, str]:
+    """探测常见端口是否在监听。
+
+    注意不要用 connect 探测本服务自己的端口：单线程 HTTP 服务器在
+    处理请求时去连自己会一直等到超时，把 status 拖慢。
+    自己这个端口直接按「在监听」处理。
+    """
+    import socket
+
+    own_ports = {8091}
+    result: dict[str, str] = {}
+    for label, port in (("nav_web", 8081), ("workbench", 8091),
+                        ("rosbridge", 9090), ("kpanel", 8080)):
+        if port in own_ports:
+            result[label] = f"listening:{port}"
+            continue
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.15)
+        try:
+            open_ = sock.connect_ex(("127.0.0.1", port)) == 0
+        except OSError:
+            open_ = False
+        finally:
+            sock.close()
+        result[label] = f"listening:{port}" if open_ else "closed"
+    return result
 
 
 def _from_task(result: TaskResult) -> Response:
@@ -110,6 +139,10 @@ class Api:
             "project_create": self._project_create,
             "start": self._mapping_start,
             "finish": self._mapping_finish,
+            "keep": self._mapping_keep,
+            "discard": self._mapping_discard,
+            "manual_enable": self._manual_enable,
+            "manual_keepalive": self._manual_keepalive,
             "process": self._process,
             "ground_propose": self._ground_propose,
             "level": self._level,
@@ -133,10 +166,62 @@ class Api:
 
     # ── 读 ────────────────────────────────────────────────
     def status(self) -> Response:
+        """一次性返回前端需要的全部状态。
+
+        字段对齐原工作台：files / processes / logs / services / orphans /
+        telemetry / navigation 都在这里，前端只调这一个端点就能刷新整个界面。
+        """
         snapshot = self.context.ros_snapshot()
+        runtime = self.context.runtime
+
+        files = self._list_pcd_files()
+
+        # 进程与端口
+        processes: dict[str, dict] = {}
+        for name in runtime.names():
+            processes[name] = {
+                "pid": runtime.pid(name),
+                "returncode": None if runtime.running(name) else 0,
+            }
+        services = _port_health()
+
+        # 日志尾部
+        logs: dict[str, str] = {}
+        log_dir = Path(getattr(runtime, "workspace", ".")) / "log" / "workbench"
+        if log_dir.is_dir():
+            for path in log_dir.glob("*.log"):
+                try:
+                    with path.open("rb") as handle:
+                        handle.seek(max(0, path.stat().st_size - 6000))
+                        logs[path.stem] = handle.read().decode(errors="replace")
+                except OSError:
+                    continue
+
+        navigation = dict(
+            started=self.navigate.active,
+            path=snapshot.get("path") or {},
+            goal=self.navigate.goal,
+            controller_mode=self.navigate.controller_mode,
+            stopped=self.navigate._stopped,
+        )
+
+        telemetry = dict(
+            trajectory=snapshot.get("trajectory") or [],
+            pose=snapshot.get("odometry"),
+            cloud=snapshot.get("cloud") or {},
+        )
+
+        # snapshot 里已含 controller / localization / cloud 等，不要重复传
         return Response.ok(
             mode=self._mode(),
+            files=sorted(files),
             projects=self.projects.list(),
+            processes=processes,
+            services=services,
+            logs=logs,
+            orphans=[],
+            telemetry=telemetry,
+            navigation=navigation,
             **snapshot,
             tasks={
                 "mapping": self.mapping.status(),
@@ -185,6 +270,45 @@ class Api:
         if found:
             return Response.file(found[0])
         return Response.missing(f"{stage} 阶段的 PCD")
+
+    def preview(self, relative_file: str, max_points: int = 120000) -> Response:
+        """预览任意 PCD：返回抽稀后的点与包围盒，供 3D 显示。
+
+        与 /api/pcd 的区别：这个返回 JSON（点 + 范围），前端能直接画，
+        并且能显示点数与 XYZ 范围做质量判断。
+        """
+        if not relative_file:
+            return Response.bad("缺少 file 参数")
+        root = Path(getattr(self.projects, "maps_root", ".")).resolve()
+        target = (root / relative_file).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return Response.bad("路径越界")
+        if not target.is_file():
+            return Response.missing("文件")
+
+        try:
+            import numpy as np
+            import open3d as o3d
+
+            cloud = o3d.io.read_point_cloud(str(target))
+            points = np.asarray(cloud.points)
+            if not len(points):
+                return Response.bad("点云为空")
+            finite = np.isfinite(points).all(axis=1)
+            points = points[finite]
+            step = max(1, len(points) // max_points)
+            sampled = points[::step]
+            return Response.ok(
+                file=relative_file,
+                count=int(len(points)),
+                points=np.round(sampled, 3).tolist(),
+                min=np.round(points.min(axis=0), 2).tolist(),
+                max=np.round(points.max(axis=0), 2).tolist(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return Response.server_error(f"读取点云失败: {exc}")
 
     def layers(self, project_name: str, max_points: int = 50000) -> Response:
         """读取项目的规划层（可通行/禁行/风险/占据）。
@@ -272,6 +396,28 @@ class Api:
         except Exception as exc:              # noqa: BLE001 - 兜底，避免 500 裸奔
             return Response.server_error(f"{type(exc).__name__}: {exc}")
 
+    #: PCD 清单缓存（10 秒），避免每秒 status 都去遍历上 G 的目录
+    _files_cache: tuple[float, list[str]] | None = None
+
+    def _list_pcd_files(self) -> list[str]:
+        now = time.time()
+        cached = self._files_cache
+        if cached and now - cached[0] < 10.0:
+            return list(cached[1])
+
+        files: list[str] = []
+        maps_root = Path(getattr(self.projects, "maps_root", "."))
+        if maps_root.is_dir():
+            for pcd in maps_root.rglob("*.pcd"):
+                try:
+                    if pcd.stat().st_size and ".workbench" not in pcd.parts:
+                        files.append(str(pcd.relative_to(maps_root)))
+                except OSError:
+                    continue
+        files.sort()
+        self._files_cache = (now, files)
+        return list(files)
+
     def _mode(self) -> str:
         if self.navigate.active:
             return "navigating"
@@ -305,6 +451,62 @@ class Api:
             return Response.bad("请给这次建图起个名字")
         return _from_task(self.mapping.finish(self.projects, name))
 
+    def _mapping_keep(self, data: dict) -> Response:
+        """保留本次录制。
+
+        新流程里 finish 已经完成命名归档，keep 只是兼容旧前端的入口。
+        """
+        project = data.get("project")
+        if not project:
+            return Response.bad("请指定要保留的项目名")
+        try:
+            found = self.projects.get(str(project))
+        except KeyError:
+            return Response.missing("项目")
+        return Response.ok(message="已保留", project=found.summary())
+
+    def _mapping_discard(self, data: dict) -> Response:
+        """放弃本次录制。
+
+        只允许删除未完成打包的项目，已完成的不删（要删请手动处理）。
+        """
+        import shutil
+
+        project = data.get("project")
+        if not project:
+            return Response.bad("请指定要放弃的项目名")
+        try:
+            found = self.projects.get(str(project))
+        except KeyError:
+            return Response.missing("项目")
+        if found.legacy:
+            return Response.bad("旧格式地图包不能删除")
+        if found.stage == "bundle":
+            return Response.bad("已完成打包的项目不能从这里删除")
+        shutil.rmtree(found.root, ignore_errors=True)
+        return Response.ok(message="已放弃并删除")
+
+    # ── 手动控制 ──────────────────────────────────────────
+    def _manual_enable(self, data: dict) -> Response:
+        """打开手动控制授权。
+
+        注意：这会让桥请求使能机器人，必须有独立急停在手。
+        """
+        published = self.context.publish_action(
+            "manual_enable", {"enabled": True})
+        if not published:
+            return Response.bad("手动授权下发失败，请检查导航服务是否启动")
+        self._manual_deadline = time.time() + float(data.get("ttl", 3.0))
+        return Response.ok(message="手动控制已授权，注意保持急停")
+
+    def _manual_keepalive(self, data: dict) -> Response:
+        """保持手动授权有效。前端需周期性调用。"""
+        self._manual_deadline = time.time() + float(data.get("ttl", 3.0))
+        published = self.context.publish_action("manual_keepalive", {})
+        if not published:
+            return Response.bad("保活失败")
+        return Response.ok(message="已保活")
+
     # ── 预处理 ────────────────────────────────────────────
     def _process(self, data: dict) -> Response:
         project = self._project_of(data)
@@ -313,9 +515,34 @@ class Api:
                                               voxel=voxel))
 
     def _ground_propose(self, data: dict) -> Response:
+        """识别地面候选，并把候选平面的点返回给前端高亮显示。
+
+        原工作台就是画绿色平面让用户目视确认，这里保持同样的做法。
+        """
         project = self._project_of(data)
-        return _from_task(self.preprocess.propose_ground(project,
-                                                         source=data.get("source")))
+        result = self.preprocess.propose_ground(project, source=data.get("source"))
+        if not result.ok:
+            return _from_task(result)
+
+        # 补上每个候选的采样点（最多 2 万点，够看形状）
+        pcd = self.preprocess._current_pcd(project, data.get("source"))
+        if pcd is not None:
+            try:
+                import numpy as np
+
+                import workbench_ground
+
+                raw = workbench_ground.propose(pcd)
+                for index, candidate in enumerate(result.data.get("candidates", [])):
+                    points = raw[index].get("points") if index < len(raw) else None
+                    if points:
+                        arr = np.asarray(points, dtype=float)
+                        step = max(1, len(arr) // 20000)
+                        result.data["candidates"][index]["points"] = arr[::step].tolist()
+            except Exception:  # noqa: BLE001 - 加点失败不影响主流程
+                pass
+
+        return _from_task(result)
 
     def _level(self, data: dict) -> Response:
         project = self._project_of(data)
