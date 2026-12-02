@@ -683,9 +683,12 @@ export class MapView3D {
   /**
    * 屏幕坐标 → 地面交点（ROS 系 x/y）。
    *
-   * 用数学平面求交而不是 raycast 一个 mesh：原工作台就是这么做的，
-   * 不依赖对象可见性，也不受物体尺寸限制。
-   * 平面在世界坐标里是 z=0（root 旋转后，世界 z 就是 ROS 的 z）。
+   * 关键：root 节点绕 X 轴转了 -90°，所以 ROS 的水平面在世界坐标里的
+   * 法向是 (0, 1, 0)，不是 (0, 0, 1)。用法向搞错的平面去求交，射线
+   * 几乎与平面平行，交点会乱飞 —— 表现就是朝向只在几个值之间跳。
+   *
+   * 最稳的做法是直接让 root 自己做 raycast：把射线变换到 root 的局部
+   * 空间，此时地面就是 z=0，再求交，最后不用转回来。
    */
   _groundPointAt(event) {
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -693,14 +696,15 @@ export class MapView3D {
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
 
-    // 世界坐标下的水平面（ROS 的 z=0 平面经 root 旋转后法向为世界 +Z）
-    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
-    const world = new THREE.Vector3();
-    if (!this.raycaster.ray.intersectPlane(plane, world)) return null;
+    // 把射线转到 root 的局部空间，那里地面就是干净的 z=0
+    const localRay = this.raycaster.ray
+      .clone()
+      .applyMatrix4(this.root.matrixWorld.clone().invert());
 
-    // 转回 ROS 坐标
-    this.root.worldToLocal(world);
-    return { x: world.x, y: world.y, z: 0 };
+    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+    const hit = new THREE.Vector3();
+    if (!localRay.intersectPlane(plane, hit)) return null;
+    return { x: hit.x, y: hit.y, z: 0 };
   }
 
   /**
