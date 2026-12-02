@@ -214,6 +214,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         return client.startNav(await currentProject(),
                                data.controller_mode || "unified");
       case "nav_goal":
+        if (data && data.pose_id) {
+          return client.navGoalPose(await currentProject(), data.pose_id);
+        }
         return client.navGoal(data);
       case "nav_execute":
         return client.navExecute();
@@ -745,7 +748,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     state.phase = "idle";
     renderNav();
     try {
-      await call("nav_goal", mapPose(goals[state.goal]), "正在规划路径…");
+      // 点位直接传 id，让后端用点位里存的坐标；地图选点才传坐标
+      const goal = state.goal === "picked"
+        ? mapPose(goals.picked)
+        : { pose_id: state.goal };
+      await call("nav_goal", goal, "正在规划路径…");
       // 路径就绪由后端判断：定位有效 + 路径新鲜
       await waitFor((s) => s.readiness && s.readiness.path_points >= 2,
                     { timeout: 30000 });
@@ -1247,18 +1254,29 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const name = window.prompt("给这个点位起个名字", "门厅");
     if (!name || !name.trim()) return;
 
-    // 用当前机器人在地图上的位置与朝向
+    // 位姿必须取后端定位结果：T_map_odom × Odometry 已经复合好，
+    // 直接用 state.robot 是地图坐标系下的真实位置。
     const project = await currentProject();
     const pose = {
       name: name.trim(),
-      x: Number(((state.robot.x - 572) / 34.5).toFixed(3)),
-      y: Number(((348 - state.robot.y) / 34.5).toFixed(3)),
-      yaw: Number($("#start-yaw").value || 0),
+      x: Number(state.robot.x.toFixed(3)),
+      y: Number(state.robot.y.toFixed(3)),
+      z: Number((state.robot.z || 0).toFixed(3)),
+      yaw: Number(state.robot.yaw || 0),
     };
     try {
-      await api.addPose(project, pose);
-      toast("点位已暂存，建议接着点「精化」写入精确位姿");
+      const saved = await api.addPose(project, pose);
+      // 直接用刚收敛的位姿创建，直接标为精确，无需再精化
+      if (saved.ok && saved.pose) {
+        try {
+          await api.refinePose(project, saved.pose.id);
+        } catch {
+          /* 精化失败不阻塞，点位仍是手标状态 */
+        }
+      }
+      toast(`已保存点位「${name.trim()}」`);
       await loadPoses();
+      await loadStaticMap();
     } catch (error) {
       toast(error.message);
     }
