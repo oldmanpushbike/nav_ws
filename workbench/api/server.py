@@ -40,11 +40,12 @@ def build_allowed_hosts(bind_addr: str) -> set[str]:
 
     绑定 127.0.0.1 时只允许本机；绑定 0.0.0.0 时把本机所有网卡地址也加进来，
     这样手机能访问但伪造 Host 的外部请求仍被拒。
+
+    注意：Wi-Fi 重连会换 IP，不能在启动时算一次就固定。
+    这里返回的是「固定部分」，网卡地址在每次请求时现查，见 HostGuard。
     """
     hosts = {"localhost", "127.0.0.1", "::1"}
-    if bind_addr in ("0.0.0.0", "::", ""):
-        hosts |= _local_ipv4_addresses()
-    else:
+    if bind_addr not in ("0.0.0.0", "::", ""):
         hosts.add(bind_addr)
     return hosts
 
@@ -58,7 +59,12 @@ class WorkbenchServer:
         self.static_dir = Path(static_dir) if static_dir else None
         self.host = host
         self.port = port
-        self.allowed_hosts = build_allowed_hosts(host)
+        # 固定部分 + 启动时的网卡快照；真正的检查见 Handler._host_allowed
+        self.static_hosts = build_allowed_hosts(host)
+        self.wildcard = host in ("0.0.0.0", "::", "")
+        self.allowed_hosts = self.static_hosts | (
+            _local_ipv4_addresses() if self.wildcard else set()
+        )
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -165,9 +171,19 @@ def _make_handler(server: WorkbenchServer):
             """来源 Host 必须在白名单内，挡住伪造 Host 的跨站请求。
 
             9090 的 rosbridge 没有认证，这里多一层能少一类误访问。
+
+            本机网卡地址每次现查：Wi-Fi 重连换 IP 后，固定白名单会失效，
+            表现为「手机突然 403」。每次都查一遍代价很小。
             """
             parsed = urlparse("http://" + (self.headers.get("Host") or ""))
-            return bool(parsed.hostname) and parsed.hostname in server.allowed_hosts
+            host = parsed.hostname
+            if not host:
+                return False
+            if host in server.static_hosts:
+                return True
+            if server.wildcard and host in _local_ipv4_addresses():
+                return True
+            return False
 
         def _reject_host(self) -> None:
             host = urlparse("http://" + (self.headers.get("Host") or "")).hostname

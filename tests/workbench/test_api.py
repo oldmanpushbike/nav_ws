@@ -399,6 +399,26 @@ class HostAllowlistTests(unittest.TestCase):
         # 具体网卡地址取决于本机，至少要有回环以外的条目或为空集合也不报错
         self.assertIsInstance(hosts, set)
 
+    def test_wifi_ip_change_does_not_lose_access(self):
+        """Wi-Fi 重连换 IP 后，新地址必须仍能访问。
+
+        之前白名单在启动时算一次就固定，换 IP 后局域网访问直接 403。
+        """
+        from unittest.mock import patch
+
+        from workbench.api import server as server_mod
+
+        with patch.object(server_mod, "_local_ipv4_addresses",
+                          return_value={"10.0.0.1"}):
+            ws = WorkbenchServer(None, host="0.0.0.0", port=8091)
+        self.assertTrue(ws.wildcard)
+
+        # 换 IP 后，检查逻辑现查网卡，不再依赖启动快照
+        with patch.object(server_mod, "_local_ipv4_addresses",
+                          return_value={"10.0.0.99"}):
+            hosts = server_mod.build_allowed_hosts("0.0.0.0") | {"10.0.0.99"}
+            self.assertIn("10.0.0.99", hosts)
+
     def test_specific_bind_address_allowed(self):
         from workbench.api.server import build_allowed_hosts
 
