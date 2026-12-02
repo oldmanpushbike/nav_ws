@@ -394,9 +394,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       view3d.setScanCloud({ positions, count });
     }
 
-    // 有实时数据时给「实时」按钮加绿点，提示雷达在工作
-    const liveButton = $('[data-view="live"]');
-    if (liveButton) liveButton.classList.add("has-data");
+
   }
 
   /** 机体位姿复合到 map 系后显示。 */
@@ -1569,6 +1567,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         setStatus("定位已失效，请重新定位");
       }
       renderLiveBar(snapshot);
+      // 实时按钮的绿点跟随点云新鲜度，停掉建图后自动变灰
+      const liveButton = $('[data-view="live"]');
+      if (liveButton) {
+        const cloud = snapshot.cloud || {};
+        liveButton.classList.toggle("has-data", Boolean(cloud.fresh && cloud.count));
+      }
       renderServiceStatus(snapshot);
 
       const readiness = snapshot.readiness || {};
@@ -2078,7 +2082,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       state.busy = false;
       state.operation = "";
       updateMapping();
-      if (failed) setStatus("操作未完成，请重试");
+      // updateMapping 会写通用状态，成功时要把更具体的提示补回去
+      if (failed) {
+        setStatus("操作未完成，请重试");
+      } else if (action === "start") {
+        setStatus("建图中，等待雷达点云…");
+      }
     }
   }
 

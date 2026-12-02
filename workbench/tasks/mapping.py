@@ -32,32 +32,37 @@ class SensorStack:
 
     def start(self, *, params_file: Path | None = None,
               warmup: float = LIO_WARMUP) -> TaskResult:
+        """启动传感器，**立即返回**，不等 LIO 预热。
+
+        原来这里同步等最多 8 秒，前端点「开始建图」后请求一直挂着，
+        界面看起来像卡死；HTTP 服务也会被这一个请求占住。
+        现在改成：拉起进程就返回，就绪与否由 status 的 cloud/odometry
+        新鲜度判断，前端轮询即可。
+        """
         runtime = self.context.runtime
-        if runtime.ros_ready():
+        if runtime.running("livox") or runtime.running("fastlio"):
             return TaskResult.failure("传感器已在运行，请先停止再启动")
 
-        runtime.spawn("livox", ["ros2", "launch", "livox_ros_driver2",
-                                "msg_MID360s_launch.py"])
-        lio_args = ["ros2", "run", "fast_lio", "fastlio_mapping", "--ros-args",
-                    "--params-file", str(params_file or
-                                          _WS_ROOT / "src/FAST_LIO_ROS2/config/mid360.yaml")]
-        runtime.spawn("fastlio", lio_args)
+        try:
+            runtime.spawn("livox", ["ros2", "launch", "livox_ros_driver2",
+                                    "msg_MID360s_launch.py"])
+            lio_args = ["ros2", "run", "fast_lio", "fastlio_mapping", "--ros-args",
+                        "--params-file", str(params_file or
+                                              _WS_ROOT / "src/FAST_LIO_ROS2/config/mid360.yaml")]
+            runtime.spawn("fastlio", lio_args)
+        except Exception as exc:              # noqa: BLE001 - 拉起失败要回滚
+            self.stop()
+            return TaskResult.failure(f"启动传感器失败: {exc}")
 
-        # 等 LIO 真正开始跑，而不是 spawn 成功就算数：
-        # 进程可能立刻退出（缺依赖、雷达没接），这时必须报错而不是假装建图已开始。
-        deadline = time.monotonic() + warmup
-        while time.monotonic() < deadline:
-            if not runtime.running("fastlio"):
-                self.stop()
-                return TaskResult.failure(
-                    "LIO 启动后立即退出，请检查雷达连接与 FAST-LIO 日志")
-            if runtime.ros_ready():
-                return TaskResult.success("传感器已启动")
-            time.sleep(0.5)
+        # 用较短的时间确认进程没立刻退出（缺依赖、设备占用会马上失败）。
+        # 只看 fastlio：livox 是 launch 包装，退出得晚一些。
+        time.sleep(0.8)
+        if not runtime.running("fastlio"):
+            self.stop()
+            return TaskResult.failure(
+                "LIO 启动后立即退出，请检查雷达连接与 FAST-LIO 日志")
 
-        self.stop()
-        return TaskResult.failure(
-            f"等待 LIO 就绪超时（{warmup:.0f} 秒），请检查雷达是否正在输出点云")
+        return TaskResult.success("传感器已启动，等待点云…")
 
     def stop(self) -> list[str]:
         return self.context.runtime.stop("fastlio", "livox")

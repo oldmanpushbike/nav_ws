@@ -21,6 +21,27 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 
+def _wait_pid_gone(pid: int, timeout: float) -> bool:
+    """等某个 pid 消失。含僵尸也算消失（会被 init 回收）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        # 已退出但未回收的僵尸不算存活
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            if stat.split(")")[-1].split()[0] == "Z":
+                return True
+        except (OSError, IndexError):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 @lru_cache(maxsize=1)
 def _manager_module():
     import process_manager  # noqa: PLC0415 - 延迟导入，避免测试期副作用
@@ -90,19 +111,24 @@ class ProcessRuntime:
             pid = int(token)
             if pid == os.getpid():
                 continue
+            # 兜底清理不追求优雅：给 0.2 秒握手，还没退就直接 KILL。
+            # 这里等太久会让「结束建图」按钮卡住十几秒。
             for sig in (signal.SIGINT, signal.SIGTERM):
                 try:
                     os.kill(pid, sig)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     break
-                except PermissionError:
+                if _wait_pid_gone(pid, 0.4):
+                    killed += 1
                     break
-                time.sleep(0.3)
-            try:
-                os.kill(pid, signal.SIGKILL)
-                killed += 1
-            except (ProcessLookupError, PermissionError):
-                pass
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    _wait_pid_gone(pid, 1.0)
+                    killed += 1
+                except (ProcessLookupError, PermissionError):
+                    pass
         return killed
 
     def stop_all(self) -> list[str]:

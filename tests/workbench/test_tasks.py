@@ -172,17 +172,24 @@ class SensorStackTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("立即退出", result.message)
 
-    def test_fails_on_timeout(self):
-        class SlowRuntime(FakeRuntime):
-            def ros_ready(self):
-                return False
+    def test_returns_without_waiting_for_ros(self):
+        """启动改为异步：拉起进程就返回，不等 ROS 就绪。
 
-            def running(self, name):
-                return True      # 进程活着但一直不就绪
+        原来同步等 8 秒，前端点「开始建图」后请求一直挂着，界面像卡死。
+        """
+        runtime = FakeRuntime()
 
-        result = self._stack(SlowRuntime()).start(warmup=0.3)
-        self.assertFalse(result.ok)
-        self.assertIn("超时", result.message)
+        def slow_ready():
+            return False                     # 永远不就绪
+
+        runtime.ros_ready = slow_ready
+        import time as _t
+        start = _t.monotonic()
+        result = self._stack(runtime).start()
+        elapsed = _t.monotonic() - start
+
+        self.assertTrue(result.ok, result.message)
+        self.assertLess(elapsed, 3.0, f"启动耗时 {elapsed:.1f}s，应小于 3s")
 
     def test_succeeds_when_ready(self):
         runtime = FakeRuntime()
