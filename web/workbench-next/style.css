@@ -2203,10 +2203,10 @@ body.map-fullscreen .map-fullscreen-hud {
 }
 
 /* 数据源切换：地图 / 实时 / 叠加 */
-.view-source button[data-source="live"] {
+.view-options button[data-view="live"] {
   position: relative;
 }
-.view-source button[data-source="live"]::after {
+.view-options button[data-view="live"]::after {
   content: "";
   position: absolute;
   top: 5px;
@@ -2216,7 +2216,7 @@ body.map-fullscreen .map-fullscreen-hud {
   border-radius: 50%;
   background: #c9d2dc;
 }
-.view-source button[data-source="live"].has-data::after {
+.view-options button[data-view="live"].has-data::after {
   background: var(--green);
   box-shadow: 0 0 0 2px rgba(52, 164, 108, 0.25);
 }

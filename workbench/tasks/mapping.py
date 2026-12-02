@@ -90,29 +90,42 @@ class MappingTask(Task):
         return TaskResult.success("已停止录制")
 
     def finish(self, projects: Any, name: str) -> TaskResult:
-        """结束建图并把原始数据归档到新项目。"""
-        if not name.strip():
-            return TaskResult.failure("请给这次建图起个名字")
-        if not _RAW_SCANS.is_file():
-            return TaskResult.failure("没有找到 scans.pcd，请确认建图时雷达有数据")
-        if _RAW_SCANS.stat().st_size == 0:
-            return TaskResult.failure("scans.pcd 为空，本次建图没有有效点云")
-        if _RAW_SCANS.stat().st_mtime < self._started_mtime:
-            return TaskResult.failure(
-                "scans.pcd 不是本次建图产生的，请确认已启动建图")
+        """结束建图并把原始数据归档到新项目。
 
-        self.stop()
-        project = projects.create(name)
-        shutil.copy2(_RAW_SCANS, project.raw_dir / "scans.pcd")
-        project.mark_stage("raw", files=["scans.pcd"],
-                           source_mtime=_RAW_SCANS.stat().st_mtime)
+        无论成功还是失败，**必须停掉 LIO 与雷达**：否则节点一直占着
+        设备与话题，下次「开始建图」会报「已在运行」，用户只能手动清理。
+        原工作台用 finally 保证这一点，这里照做。
+        """
+        try:
+            if not name.strip():
+                return TaskResult.failure("请给这次建图起个名字")
+            if not _RAW_SCANS.is_file():
+                return TaskResult.failure("没有找到 scans.pcd，请确认建图时雷达有数据")
+            if _RAW_SCANS.stat().st_size == 0:
+                return TaskResult.failure("scans.pcd 为空，本次建图没有有效点云")
+            if _RAW_SCANS.stat().st_mtime < self._started_mtime:
+                return TaskResult.failure(
+                    "scans.pcd 不是本次建图产生的，请确认已启动建图")
 
-        return TaskResult.success(
-            "已归档",
-            project=project.root.name,
-            stage=project.stage,
-            file=str(project.raw_dir / "scans.pcd"),
-        )
+            project = projects.create(name)
+            shutil.copy2(_RAW_SCANS, project.raw_dir / "scans.pcd")
+            project.mark_stage("raw", files=["scans.pcd"],
+                               source_mtime=_RAW_SCANS.stat().st_mtime)
+
+            return TaskResult.success(
+                "已归档",
+                project=project.root.name,
+                stage=project.stage,
+                file=str(project.raw_dir / "scans.pcd"),
+            )
+        finally:
+            # 一定要停：LIO 与雷达都释放掉，下次建图才能重新启动
+            held = self._stack.stop()
+            self._active = False
+            self._started_at = None
+            if held:
+                self.context.emit("task_error", {
+                    "task": "mapping", "message": f"端口未释放: {held}"})
 
 
 class LocalizeTask(Task):

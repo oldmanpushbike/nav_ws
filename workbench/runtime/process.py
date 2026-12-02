@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
 import sys
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -45,20 +49,66 @@ class ProcessRuntime:
         self._manager.spawn(name, args)
         self._declared_ports[name] = ports
 
+    #: 服务名 → 外部进程的命令行特征。
+    #: 用户可能手动起过 lookalike 进程，或者上一次没清干净，
+    #: 只认自己 spawn 的会漏掉它们，导致「结束建图」后节点仍占着设备。
+    EXTERNAL_PATTERNS = {
+        "livox": "livox_ros_driver2_node",
+        "fastlio": "fastlio_mapping",
+        "localization": "open3d_loc_node",
+        "nav": "workbench_navigation.launch",
+    }
+
     def stop(self, *names: str) -> list[str]:
         """停止指定服务，返回仍被占用的端口（字符串形式，可直接展示）。"""
         held: list[str] = []
         for name in names:
-            if not self.running(name):
-                continue
-            try:
-                self._manager.stop(name, expect_ports=self._declared_ports.get(name, ()))
-            except Exception as exc:                 # noqa: BLE001 - 停止不应因单点失败而中断
-                held.append(f"{name}: {exc}")
+            if self.running(name):
+                try:
+                    self._manager.stop(
+                        name, expect_ports=self._declared_ports.get(name, ()))
+                except Exception as exc:             # noqa: BLE001
+                    held.append(f"{name}: {exc}")
+            # 兜底：清掉同名但不在托管表里的进程
+            self._reap_external(name)
         return held
 
+    def _reap_external(self, name: str) -> int:
+        """按命令行特征结束同名进程，返回清理数量。"""
+        pattern = self.EXTERNAL_PATTERNS.get(name)
+        if not pattern:
+            return 0
+        killed = 0
+        try:
+            out = subprocess.run(["pgrep", "-f", pattern],
+                                 capture_output=True, text=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        for token in out.stdout.split():
+            if not token.isdigit():
+                continue
+            pid = int(token)
+            if pid == os.getpid():
+                continue
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    break
+                except PermissionError:
+                    break
+                time.sleep(0.3)
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                pass
+        return killed
+
     def stop_all(self) -> list[str]:
-        return self.stop(*self._manager.names())
+        """停掉所有已知服务，包括不在托管表里的同名进程。"""
+        names = set(self._manager.names()) | set(self.EXTERNAL_PATTERNS)
+        return self.stop(*sorted(names))
 
     # ── 查询 ──────────────────────────────────────────────
     def running(self, name: str) -> bool:

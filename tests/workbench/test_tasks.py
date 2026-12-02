@@ -194,6 +194,74 @@ class SensorStackTests(unittest.TestCase):
         self.assertFalse(self._stack(runtime).start(warmup=0.2).ok)
 
 
+class MappingFinishStopsSensorsTests(unittest.TestCase):
+    """结束建图必须停掉 LIO 与雷达，否则下次建图会报「已在运行」。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = ProjectStore(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _task(self, runtime):
+        return MappingTask(make_context(runtime=runtime))
+
+    def test_stops_sensors_even_when_finish_fails(self):
+        """没命名就直接返回失败，但传感器仍要被停掉。"""
+        runtime = FakeRuntime(running={"livox", "fastlio"})
+        task = self._task(runtime)
+        task._active = True
+
+        result = task.finish(self.store, "   ")
+        self.assertFalse(result.ok)
+        self.assertIn("fastlio", runtime.stopped)
+        self.assertIn("livox", runtime.stopped)
+        self.assertFalse(task.active)
+
+    def test_stops_sensors_when_pcd_missing(self):
+        from workbench.tasks import mapping as mapping_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "不存在.pcd"
+            original = mapping_mod._RAW_SCANS
+            mapping_mod._RAW_SCANS = missing
+            try:
+                runtime = FakeRuntime(running={"livox", "fastlio"})
+                task = self._task(runtime)
+                task._active = True
+
+                result = task.finish(self.store, "门厅")
+                self.assertFalse(result.ok)
+                self.assertIn("fastlio", runtime.stopped)
+                self.assertIn("livox", runtime.stopped)
+            finally:
+                mapping_mod._RAW_SCANS = original
+
+    def test_success_also_stops_sensors(self):
+        import time
+        from workbench.tasks import mapping as mapping_mod
+
+        # 伪造一个本次产生的 scans.pcd
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "scans.pcd"
+            fake.write_bytes(b"# .PCD v0.7\nDATA ascii\n0 0 0\n")
+            original = mapping_mod._RAW_SCANS
+            mapping_mod._RAW_SCANS = fake
+            try:
+                runtime = FakeRuntime(running={"livox", "fastlio"})
+                task = self._task(runtime)
+                task._active = True
+                task._started_mtime = fake.stat().st_mtime - 1
+
+                result = task.finish(self.store, "门厅")
+                self.assertTrue(result.ok, result.message)
+                self.assertIn("fastlio", runtime.stopped)
+                self.assertIn("livox", runtime.stopped)
+            finally:
+                mapping_mod._RAW_SCANS = original
+
+
 class LocalizeGuardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

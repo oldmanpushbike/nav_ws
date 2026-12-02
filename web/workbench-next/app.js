@@ -79,8 +79,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     backend: "open3d",
     controllerMode: "unified",
     picking: false,
-    //: 数据源：map 只看静态地图，live 只看实时雷达，both 叠加
-    viewSource: "map",
     // map ← camera_init 变换（来自 /map_to_odom），用于把扫描叠到地图上
     mapToOdom: null,
     lastScan: null,
@@ -396,8 +394,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       view3d.setScanCloud({ positions, count });
     }
 
-    // 有实时数据时给「实时」按钮加个绿点，提示雷达在工作
-    const liveButton = $('[data-source="live"]');
+    // 有实时数据时给「实时」按钮加绿点，提示雷达在工作
+    const liveButton = $('[data-view="live"]');
     if (liveButton) liveButton.classList.add("has-data");
   }
 
@@ -595,36 +593,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
   };
 
-  // ── 数据源切换：地图 / 实时 / 叠加 ─────────────────────
-  /** 按数据源模式控制地图与扫描的可见性。 */
-  function applyViewSource() {
-    if (!view3d) return;
-    const source = state.viewSource;
-    view3d.setGroupVisible("map", source === "map" || source === "both");
-    view3d.setGroupVisible("scan", source === "live" || source === "both");
-  }
-
-  $$("[data-source]").forEach((button) => {
-    button.onclick = () => {
-      state.viewSource = button.dataset.source;
-      $$("[data-source]").forEach((b) => {
-        const on = b === button;
-        b.classList.toggle("selected", on);
-        b.setAttribute("aria-pressed", String(on));
-      });
-      applyViewSource();
-
-      // 切到实时但还没数据时，明确告诉用户为什么是空的
-      if (state.viewSource === "live" && !state.lastScan) {
-        setStatus(
-          state.stage >= 1 || state.locStarted
-            ? "等待雷达数据…"
-            : "实时视图需要先启动建图或定位",
-        );
-      }
-    };
-  });
-
   $("#preview-load").onclick = loadPreview;
   $("#preview-stage").onchange = () => {
     if ($("#preview-info").textContent !== "尚未加载") loadPreview();
@@ -684,7 +652,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       view3d.setStaticCloud(null);
       view3d.clearCompareCloud();
       setMapEmpty(true);
-  applyViewSource();
       return;
     }
     try {
@@ -1806,18 +1773,44 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
   });
   syncFullscreenButton();
-  /** 视图模式：点云 / 栅格 / 叠加。控制 3D 视图里两组的可见性。 */
+  /**
+   * 三种视图，仿原工作台做成一排单选：
+   *   点云 = 静态地图，栅格 = 规划层，实时 = 雷达扫描
+   */
   function updateView() {
     if (!view3d) return;
-    const mode = state.view || "cloud";
-    view3d.setGroupVisible("map", mode === "cloud" || mode === "both");
-    view3d.setGroupVisible("compare", true); // 对比点云独立控制
-    const gridWanted = mode === "grid" || mode === "both";
-    if (!gridWanted) {
-      view3d.setGroupVisible("grid", false);
-    } else {
+    const mode = state.view || "map";
+
+    view3d.setGroupVisible("map", mode === "map");
+    view3d.setGroupVisible("scan", mode === "live");
+    view3d.setGroupVisible("compare", mode === "map");
+
+    if (mode === "grid") {
       applyLayers();
+      view3d.setGroupVisible("grid", true);
+    } else {
+      view3d.setGroupVisible("grid", false);
     }
+
+    // 切到实时但还没数据时，说明原因而不是留一片空白
+    if (mode === "live" && !state.lastScan) {
+      setStatus(
+        state.stage >= 1 || state.locStarted
+          ? "等待雷达数据…"
+          : "实时视图需要先启动建图或定位",
+      );
+    }
+  }
+
+  /** 程序化切换视图（建图开始时自动切到实时用）。 */
+  function setView(mode) {
+    state.view = mode;
+    $$("[data-view]").forEach((b) => {
+      const on = b.dataset.view === mode;
+      b.classList.toggle("selected", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    updateView();
   }
   $$("[data-view]").forEach(
     (b) =>
@@ -2095,13 +2088,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       case "start":
         state.stage = 1;
         // 建图开始后自动切到实时视图，让用户立刻看到点云
-        state.viewSource = "live";
-        $$("[data-source]").forEach((b) => {
-          const on = b.dataset.source === "live";
-          b.classList.toggle("selected", on);
-          b.setAttribute("aria-pressed", String(on));
-        });
-        applyViewSource();
+        setView("live");
         setStatus("建图中，实时视图等待雷达数据…");
         break;
       case "finish":
@@ -2297,7 +2284,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   });
   $("#current-map").textContent = "未选择";
   setMapEmpty(true);
-  applyViewSource();
   startPolling();
   setStatus("正在连接后端与 rosbridge…");
 })();
