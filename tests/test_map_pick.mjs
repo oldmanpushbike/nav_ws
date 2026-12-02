@@ -1,133 +1,120 @@
-/* 模拟指针事件，验证选点交互：按下定位置、拖动定朝向、松手完成。 */
+/* 选点状态机测试。
+ *
+ * 只验证「按下 → 拖动 → 松手」的状态流转与上报内容。
+ * 屏幕射线打地面的几何计算由 test_ray_ground.mjs 用真实 three.js 覆盖，
+ * 两个文件分工明确，互不掺杂桩件。
+ */
 import { readFileSync } from "node:fs";
+import * as THREE from "../web/workbench-next/vendor/three.module.js";
 
-// 最小 three.js 桩件
-const calls = { pick: [], controls: [] };
-class V3 { constructor(x=0,y=0,z=0){this.x=x;this.y=y;this.z=z;} clone(){return new V3(this.x,this.y,this.z);} }
-let groundHit = { x: 1, y: 2, z: 0 };
+const src = readFileSync(
+  new URL("../web/workbench-next/map3d.js", import.meta.url), "utf8");
 
-const THREE = {
-  Vector2: class { constructor(){this.x=0;this.y=0;} },
-  Vector3: V3,
-  Plane: class { constructor(){} },
-  Raycaster: class {
-    constructor(){ this.setFromCamera = () => {
-      // 用一个可变的 mock ray，intersectPlane 直接返回 groundHit
-      this.ray = { intersectPlane: (_p, out) => {
-        out.x = groundHit.x; out.y = groundHit.y; out.z = 0; return true;
-      }};
-    }; }
-  },
-  Group: class { constructor(){this.rotation={x:0,z:0};this.children=[];}
-    add(){} remove(){} worldToLocal(v){return v;} },
-};
-
-function makeView() {
-  const handlers = {};
-  const dom = {
-    style: {}, addEventListener: (n, f) => (handlers[n] = f),
-    setPointerCapture(){}, releasePointerCapture(){},
-    getBoundingClientRect: () => ({ left:0, top:0, width:800, height:600 }),
-  };
-  return {
-    view: {
-      picking: false,
-      controls: { enabled: true },
-      raycaster: new THREE.Raycaster(),
-      pointer: new THREE.Vector2(),
-      camera: {},
-      renderer: { domElement: dom },
-      root: { worldToLocal: (v) => v },
-      _dragOrigin: null,
-      _lastDraggedYaw: null,
-      onPick: (p) => calls.pick.push(p),
-      setPicking(enabled) {
-        this.picking = enabled;
-        this.controls.enabled = !enabled;
-        calls.controls.push(enabled);
-        if (!enabled) this._dragOrigin = null;
-      },
-      _groundPointAt: null, _onPointerDown: null, _onPointerMove: null, _onPointerUp: null,
-    },
-    handlers,
-  };
-}
-
-// 从源文件摘出这几个方法绑定到桩件上
-const src = readFileSync(new URL('../web/workbench-next/map3d.js', import.meta.url), "utf8");
+/** 从源码里摘出某个方法（按花括号配对）。 */
 function extract(name) {
   const i = src.indexOf(`  ${name}(`);
   if (i < 0) throw new Error("找不到 " + name);
-  let depth = 0, started = false, j = i;
-  for (; j < src.length; j++) {
+  let depth = 0, started = false;
+  for (let j = i; j < src.length; j++) {
     if (src[j] === "{") { depth++; started = true; }
-    else if (src[j] === "}") { depth--; if (started && depth === 0) { j++; break; } }
+    else if (src[j] === "}") { depth--; if (started && depth === 0) return src.slice(i, j + 1); }
   }
-  return src.slice(i, j);
+  throw new Error("方法未闭合: " + name);
 }
 
-const { view, handlers } = makeView();
-const body = ["_groundPointAt", "_onPointerDown", "_onPointerMove", "_onPointerUp"]
+// _groundPointAt 用桩件：按脚本预设依次返回地面点
+const body = ["_onPointerDown", "_onPointerMove", "_onPointerUp"]
   .map(extract).join("\n");
-// 用 class 包一层，让这些方法能互相调用 this.xxx
-const factory = new Function("THREE", `return class { ${body} };`);
-const Impl = factory(THREE);
-const impl = new Impl();
-for (const name of ["_groundPointAt", "_onPointerDown", "_onPointerMove", "_onPointerUp"]) {
-  view[name] = impl[name].bind(view);
+const Impl = new Function("THREE", `return class { ${body} };`)(THREE);
+
+const picked = [];
+const view = {
+  picking: false,
+  controls: { enabled: true },
+  renderer: {
+    domElement: {
+      setPointerCapture() {},
+      releasePointerCapture() {},
+    },
+  },
+  _dragOrigin: null,
+  _lastDraggedYaw: null,
+  onPick: (p) => picked.push(p),
+  setPicking(enabled) {
+    this.picking = enabled;
+    this.controls.enabled = !enabled;
+    if (!enabled) this._dragOrigin = null;
+  },
+};
+// 桩件也要绑上，否则 this._groundPointAt 找不到
+view._groundPointAt = () => {
+  const hits = globalThis.__hits || [];
+  return hits.length ? { ...hits.shift() } : null;
+};
+for (const name of ["_onPointerDown", "_onPointerMove", "_onPointerUp"]) {
+  view[name] = Impl.prototype[name].bind(view);
 }
 
 let pass = 0, fail = 0;
-const check = (n, ok, d="") => { ok ? pass++ : fail++; console.log(`  ${ok?"✔":"✘"} ${n}${d?"  "+d:""}`); };
+const check = (n, ok, d = "") => {
+  ok ? pass++ : fail++;
+  console.log(`  ${ok ? "✔" : "✘"} ${n}${d ? "  " + d : ""}`);
+};
 
-console.log("选点交互");
+console.log("选点状态机");
 view.setPicking(true);
 check("进入选点后禁用视角旋转", view.controls.enabled === false);
 
-// 按下
-groundHit = { x: 3.0, y: -1.0, z: 0 };
-view._onPointerDown({ button: 0, clientX: 400, clientY: 300, pointerId: 1 });
-check("按下上报位置", calls.pick.length === 1 && calls.pick[0].x === 3.0,
-      JSON.stringify(calls.pick[0] && {x:calls.pick[0].x, dragging:calls.pick[0].dragging}));
-check("按下时标记 dragging", calls.pick[0].dragging === true);
+// 按下：取第一个地面点
+globalThis.__hits = [{ x: 3, y: -1, z: 0 }];
+view._onPointerDown({ button: 0, pointerId: 1 });
+check("按下上报位置", picked.at(-1).x === 3 && picked.at(-1).y === -1,
+      JSON.stringify({ x: picked.at(-1).x, y: picked.at(-1).y }));
+check("按下标记 dragging", picked.at(-1).dragging === true);
 
-// 拖动：向右 2m → yaw ≈ 0
-groundHit = { x: 5.0, y: -1.0, z: 0 };
-view._onPointerMove({ clientX: 460, clientY: 300, pointerId: 1 });
-const last = calls.pick[calls.pick.length - 1];
-check("拖动算出朝向", Math.abs(last.yaw) < 0.01, `yaw=${last.yaw?.toFixed(3)}`);
+// 右拖 2m → yaw ≈ 0
+globalThis.__hits = [{ x: 5, y: -1, z: 0 }];
+view._onPointerMove({ pointerId: 1 });
+check("右拖算出 0°", Math.abs(picked.at(-1).yaw) < 0.01,
+      `yaw=${(picked.at(-1).yaw * 180 / Math.PI).toFixed(0)}°`);
+check("拖动中位置仍是按下点", picked.at(-1).x === 3 && picked.at(-1).y === -1);
 
-// 拖动：向上 2m → yaw ≈ +90°
-groundHit = { x: 3.0, y: 1.0, z: 0 };
-view._onPointerMove({ clientX: 400, clientY: 240, pointerId: 1 });
-const last2 = calls.pick[calls.pick.length - 1];
-check("向上拖动 yaw ≈ 90°", Math.abs(last2.yaw - Math.PI/2) < 0.05,
-      `yaw=${(last2.yaw*180/Math.PI).toFixed(0)}°`);
+// 上拖 2m → yaw ≈ +90°
+globalThis.__hits = [{ x: 3, y: 1, z: 0 }];
+view._onPointerMove({ pointerId: 1 });
+check("上拖算出 90°", Math.abs(picked.at(-1).yaw - Math.PI / 2) < 0.05,
+      `yaw=${(picked.at(-1).yaw * 180 / Math.PI).toFixed(0)}°`);
 
-// 松手：只通知一次 dragging=false，不代表提交
-groundHit = { x: 3.0, y: 1.0, z: 0 };
+// 松手：只上报，不退出选点
 view._onPointerUp({ pointerId: 1 });
-const done = calls.pick[calls.pick.length - 1];
-check("松手上报 dragging=false", done.dragging === false);
-check("松手保留位置", done.x === 3.0 && done.y === -1.0, `(${done.x}, ${done.y})`);
-check("松手保留朝向", Math.abs(done.yaw - Math.PI/2) < 0.05);
-check("松手后仍在选点模式", view.picking === true && view.controls.enabled === false);
-check("松手后可继续调整", view._dragOrigin === null,
-      "下一次按下应能重新开始");
+check("松手上报 dragging=false", picked.at(-1).dragging === false);
+check("松手保留位置", picked.at(-1).x === 3 && picked.at(-1).y === -1);
+check("松手保留朝向", Math.abs(picked.at(-1).yaw - Math.PI / 2) < 0.05);
+check("松手后仍在选点模式",
+      view.picking === true && view.controls.enabled === false);
+check("松手后可重新开始", view._dragOrigin === null);
 
-// 再拖一次：覆盖上一次的朝向（按下与移动要给不同的地面点）
-groundHit = { x: 6.0, y: 2.0, z: 0 };
-view._onPointerDown({ button: 0, clientX: 400, clientY: 300, pointerId: 2 });
-groundHit = { x: 8.0, y: 2.0, z: 0 };   // 向右 2m → yaw 0
-view._onPointerMove({ clientX: 460, clientY: 300, pointerId: 2 });
-const second = calls.pick[calls.pick.length - 1];
-check("重新拖动可改朝向", Math.abs(second.yaw) < 0.01,
-      `yaw=${(second.yaw*180/Math.PI).toFixed(0)}°`);
+// 二次拖动：可以改朝向
+globalThis.__hits = [{ x: 6, y: 2, z: 0 }];
+view._onPointerDown({ button: 0, pointerId: 2 });
+globalThis.__hits = [{ x: 8, y: 2, z: 0 }];
+view._onPointerMove({ pointerId: 2 });
+check("重新拖动可改朝向", Math.abs(picked.at(-1).yaw) < 0.01,
+      `yaw=${(picked.at(-1).yaw * 180 / Math.PI).toFixed(0)}°`);
 view._onPointerUp({ pointerId: 2 });
 
-// 用户点「完成」后才退出选点
+// 点「完成」才真正退出
 view.setPicking(false);
-check("点完成后恢复视角", view.controls.enabled === true);
+check("点完成后恢复视角", view.controls.enabled === true && view.picking === false);
 
-console.log(`\n通过 ${pass}/${pass+fail}`);
+// 位移太小不更新朝向
+view.setPicking(true);
+globalThis.__hits = [{ x: 0, y: 0, z: 0 }];
+view._onPointerDown({ button: 0, pointerId: 3 });
+const before = picked.length;
+globalThis.__hits = [{ x: 0.02, y: 0.02, z: 0 }];
+view._onPointerMove({ pointerId: 3 });
+check("微小位移不更新朝向", picked.length === before);
+
+console.log(`\n通过 ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);
