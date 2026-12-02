@@ -48,8 +48,10 @@ class NavigateTask(Task):
         self._controller_mode = mode
         self._stopped = False
 
+        # 让导航栈复用已有的 rosbridge（建图时已按需要拉起），
+        # 避免两个实例抢 9090。launch_web 保持 false 就不会再起一个。
         args = ["ros2", "launch", str(_WS_ROOT / "scripts/workbench_navigation.launch.py"),
-                f"controller_mode:={mode}"]
+                f"controller_mode:={mode}", "launch_web:=false"]
         self.context.runtime.spawn("nav", args, ports=(8081, 9090))
         return TaskResult.success("导航栈已启动", controller_mode=mode)
 

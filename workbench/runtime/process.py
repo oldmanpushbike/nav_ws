@@ -78,6 +78,7 @@ class ProcessRuntime:
         "fastlio": "fastlio_mapping",
         "localization": "open3d_loc_node",
         "nav": "workbench_navigation.launch",
+        "rosbridge": "rosbridge_websocket",
     }
 
     def stop(self, *names: str) -> list[str]:
