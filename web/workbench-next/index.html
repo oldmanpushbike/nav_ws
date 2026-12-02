@@ -459,7 +459,7 @@
           </aside>
           <div class="map-status">
             <i class="status-dot"></i><span id="motion-status">准备就绪</span
-            ><span class="mode-tag">模拟地图</span>
+            >
           </div>
           <div class="scale"><span>2 m</span><i></i></div>
           <div class="pick-notice" id="pick-notice" hidden>
@@ -470,7 +470,7 @@
           <div class="stop-overlay" id="stop-overlay" hidden>
             <span class="stop-symbol">Ⅱ</span>
             <h2>已请求停止运动</h2>
-            <p>模拟运动已停止。</p>
+            <p>已向控制器发送停止指令。</p>
             <button class="primary" id="release-stop">返回检查</button>
           </div>
         </div>
@@ -654,15 +654,18 @@
           id="alignment-confirm"
         />位置与朝向正确（演示）</label
       ><button id="alignment-start" class="primary" disabled>确认并规划</button>
-      <p class="sheet-note">本页仅模拟接口状态，不启动硬件服务。</p>
+      <p class="sheet-note">此处只调整参数，不会启动或停止任何服务。</p>
     </dialog>
     <dialog id="confirm-dialog">
       <div class="confirmation">
         <span class="confirm-icon"
           ><svg class="icon" aria-hidden="true"><use href="#route" /></svg
         ></span>
-        <h2>前往<span id="confirm-goal">会议室</span>？</h2>
-        <p>将开始模拟导航。<br />不会向机器人发送运动指令。</p>
+        <h2>前往 <span id="confirm-goal">目的地</span>？</h2>
+        <p>
+          机器人将开始沿规划路径行走。<br />
+          随时可以点「停止导航」，但请保持急停在手。
+        </p>
       </div>
       <div class="dialog-buttons">
         <button class="secondary" data-close="confirm-dialog">取消</button
@@ -695,6 +698,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=20"></script>
+    <script type="module" src="app.js?v=21"></script>
   </body>
 </html>

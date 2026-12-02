@@ -77,7 +77,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   // ── 真实后端调用 ──────────────────────────────────────
-  // 通过 ?live=1 启用；默认仍走模拟，方便没有后端时预览界面。
   // 两者共用同一套流程约束（等状态、不许跳步），只是数据来源不同。
   const api = workbenchApi;
 
@@ -190,7 +189,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   /**
-   * 统一的调用入口：live 模式走真实后端，否则走模拟。
+   * 统一的后端调用入口。
    * 真实模式下失败会抛出带中文说明的 Error。
    */
   async function call(action, data, message, method, path) {
@@ -669,9 +668,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function clearPreparation() {
     state.epoch++;
     stopAnimation();
-    if (state.localized) intent("stop_localization");
+    if (state.locStarted) intent("stop_localization");
+    state.locStarted = false;
     state.localized = false;
-    state.confirmed = false;
+    state.localized = false;
     state.prepared = false;
     state.pathReady = false;
     state.busy = false;
@@ -717,18 +717,18 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         },
         poseId ? "从固定点位启动定位…" : "按指定位置启动定位…",
       );
-      state.localized = true;
+      state.locStarted = true;
       // 必须等后端报告定位有效，不能只看请求成功
       await waitFor(
         (s) => (s.localization && s.localization.accepted) || s.mode === "idle",
         { timeout: 30000 },
       );
       // 定位算法给出 accepted 就算通过，不再要求人工勾选核对
-      state.confirmed = Boolean(
-        (await api.status()).localization &&
-        (await api.status()).localization.accepted,
+      const finalStatus = await api.status();
+      state.localized = Boolean(
+        finalStatus.localization && finalStatus.localization.accepted,
       );
-      if (state.confirmed) {
+      if (state.localized) {
         setStatus("定位已通过，可以开始导航");
       } else {
         setStatus("定位尚未通过，请检查初值或换个位置");
@@ -777,7 +777,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
   async function startNavigation() {
     $("#confirm-dialog").close();
-    if (state.stopped || state.busy || !state.confirmed || !state.pathReady)
+    if (state.stopped || state.busy || !state.localized || !state.pathReady)
       return;
     state.busy = true;
     state.operation = "nav";
@@ -788,7 +788,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       state.running = true;
       state.last = 0;
       state.phase = "running";
-      setStatus("导航中（模拟）");
+      setStatus("正在前往目的地");
       state.frame = requestAnimationFrame(tick);
     } catch (error) {
       state.pathReady = false;
@@ -805,7 +805,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     stopAnimation();
     state.pathReady = false;
     state.phase = reached ? "arrived" : "idle";
-    setStatus(reached ? "已到达（模拟）" : "已请求停止，需重新规划");
+    setStatus(reached ? "已到达" : "已请求停止，需重新规划");
     renderNav();
   }
   // ── 缺失函数恢复（3D 版本）────────────────────────────
@@ -873,7 +873,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const localization = $("#hud-localization");
     const path = $("#hud-path");
     if (localization) {
-      localization.textContent = state.confirmed
+      localization.textContent = state.localized
         ? "已确认"
         : state.localized
           ? "待确认"
@@ -892,23 +892,31 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 界面状态总入口。任何状态变化最后都调它，保证显示一致。 */
   function renderNav() {
-    const localized = state.confirmed;
+    const localized = state.localized;
     const gated = $("#nav-gated");
     if (gated) gated.setAttribute("aria-disabled", localized ? "false" : "true");
 
     const navigate = $("#navigate");
     if (navigate) {
+      // 按流程给出当前该做什么，避免用户不知道下一步点哪
       navigate.textContent = state.running
         ? "停止导航"
         : state.phase === "arrived"
           ? "已到达"
           : !localized
             ? "准备定位"
-            : !state.pathReady
-              ? "规划路径"
-              : "开始导航";
+            : !state.prepared
+              ? "开始导航"
+              : !state.pathReady
+                ? "规划路径"
+                : "开始行走";
       navigate.disabled = state.stopped || state.busy || state.phase === "arrived";
     }
+
+    // 目的地只在导航栈起来后才可选；规划出路径后要先能重选
+    const goalBlocked = !state.prepared || state.running;
+    const pickGoal = $("#pick-goal");
+    if (pickGoal) pickGoal.disabled = goalBlocked;
 
     const endButton = $("#end-navigation");
     if (endButton) {
@@ -962,11 +970,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   $("#end-navigation").onclick = () => {
     intent("nav_stop");
     clearPreparation();
-    setStatus("定位与导航已结束（模拟）");
+    setStatus("定位与导航已结束");
   };
   async function startNavigationService() {
     if (state.stopped || state.busy) return;
-    state.confirmed = true;
+    state.localized = true;
     state.busy = true;
     state.operation = "nav";
     renderNav();
@@ -1057,7 +1065,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         : state.stage === 1
           ? "点云录制仍在继续，请返回后结束建图。"
           : "网页停止会禁用指令桥，不代替硬件急停。";
-    setStatus("已请求停止运动（模拟）");
+    setStatus("已请求停止运动");
   };
   $("#release-stop").onclick = () => {
     state.stopped = false;
@@ -1228,7 +1236,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       refine.className = "pose-icon-button";
       refine.title = "用当前定位结果精化该点位";
       refine.innerHTML = '<svg class="icon"><use href="#cross"/></svg>';
-      refine.disabled = !state.confirmed || poseStale;
+      refine.disabled = !state.localized || poseStale;
       refine.onclick = (event) => {
         event.stopPropagation();
         refinePose(pose);
@@ -1277,7 +1285,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   async function addPose() {
     if (!api) return toast("后端未连接，无法保存点位");
-    if (!state.confirmed) return toast("定位合格后才能存点位");
+    if (!state.localized) return toast("定位合格后才能存点位");
     const name = window.prompt("给这个点位起个名字", "门厅");
     if (!name || !name.trim()) return;
 
@@ -1339,7 +1347,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 根据定位状态刷新卡片、门控与点位可用性。 */
   function renderLocalizationCard() {
-    const confirmed = state.confirmed;
+    const confirmed = state.localized;
     const running = state.localized && !state.busy;
 
     if (confirmed) {
@@ -1484,13 +1492,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
       // 定位算法给出 accepted 即视为通过，直接解锁后续步骤
       const accepted = Boolean(snapshot.localization && snapshot.localization.accepted);
-      if (accepted && !state.confirmed && !state.busy) {
-        state.confirmed = true;
+      if (accepted && !state.localized && !state.busy) {
+        state.localized = true;
         renderNav();
         setStatus("定位已通过，可以开始导航");
-      } else if (!accepted && state.confirmed && snapshot.mode === "localizing") {
+      } else if (!accepted && state.localized && snapshot.mode === "localizing") {
         // 定位重新失效：收回确认，避免在错误位姿上继续
-        state.confirmed = false;
+        state.localized = false;
         renderNav();
         setStatus("定位已失效，请重新定位");
       }
@@ -1909,7 +1917,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     toast(`已加载 ${project.name}`);
   };
   $("#save-pose").onclick = () => {
-    if (!state.confirmed || state.stopped)
+    if (!state.localized || state.stopped)
       return toast("请先确认有效定位，再暂存位置。");
     $("#settings-dialog").close();
     $("#name-input").value = "";
@@ -2000,11 +2008,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (!state.stopped)
       setStatus(
         state.stage === 1
-          ? "正在录制（模拟）"
+          ? "正在录制"
           : state.stage === 2
             ? "待保留地图"
             : state.stage === 7
-              ? "地图包已生成（模拟）"
+              ? "地图包已生成"
               : "建图预览",
       );
   }
