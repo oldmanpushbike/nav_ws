@@ -428,15 +428,20 @@ svg {
 .map-stage {
   min-height: 0;
   position: relative;
+  /* 纵向排：3D 视图占满剩余高度，下面是两条状态栏 */
+  display: flex;
+  flex-direction: column;
+  gap: 0;
   background: #ebedf0;
   border-radius: 20px;
   overflow: hidden;
 }
 .viewport {
   width: 100%;
-  height: 100%;
+  /* 占满剩余空间，而不是写死 100% —— 否则会把下面的状态栏挤出去 */
+  flex: 1 1 auto;
+  min-height: 320px;
   position: relative;
-  min-height: 480px;
   overflow: hidden;
   touch-action: none;
   cursor: grab;
@@ -2029,7 +2034,7 @@ body.map-fullscreen .map-fullscreen-hud {
   align-items: center;
   gap: 16px;
   padding: 8px 14px;
-  margin-top: 8px;
+  margin: 8px 8px 0;
   border-radius: 12px;
   background: #fff;
   border: 1px solid var(--line);
@@ -2160,7 +2165,7 @@ body.map-fullscreen .map-fullscreen-hud {
   align-items: center;
   gap: 6px;
   padding: 6px 14px;
-  margin-top: 6px;
+  margin: 6px 8px 8px;
   border-radius: 10px;
   background: #fafbfc;
   border: 1px solid var(--line);
