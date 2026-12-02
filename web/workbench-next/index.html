@@ -511,112 +511,13 @@
     </main>
     <dialog id="settings-dialog">
       <div class="sheet-header">
-        <h2>更多设置</h2>
+        <h2>服务日志</h2>
         <button class="done-button" data-close="settings-dialog">完成</button>
       </div>
-      <div class="settings-group grouped">
-        <label class="setting-row" for="localization-backend"
-          ><span>定位方式</span
-          ><select id="localization-backend">
-            <option value="open3d">自动匹配</option>
-            <option value="python">指定初始点位</option>
-          </select></label
-        >
-      </div>
-      <p class="sheet-note option-note">
-        指定起点时使用手动定位方式；切换方式前需结束当前定位。
+      <pre class="log-box log-box-full" id="log-box">暂无日志</pre>
+      <p class="sheet-note">
+        日志尾部各保留最近 6 KB。切换服务后重新打开本页可刷新。
       </p>
-
-      <details class="settings-group grouped">
-        <summary class="popover-subtitle">服务日志</summary>
-        <pre class="log-box" id="log-box">暂无日志</pre>
-      </details>
-      <div class="settings-group grouped">
-        <div class="setting-row">
-          <label for="speed">速度上限</label
-          ><span><output for="speed" id="speed-value">0.20</output> m/s</span>
-        </div>
-        <div class="slider-row">
-          <span>慢</span
-          ><input
-            id="speed"
-            type="range"
-            min="0.1"
-            max="0.35"
-            step="0.05"
-            value="0.2"
-          /><span>快</span>
-        </div>
-        <label class="setting-row" for="avoidance"
-          ><span>局部避障</span
-          ><input class="switch" id="avoidance" type="checkbox" checked /></label
-        ><label class="setting-row" for="show-local"
-          ><span>显示局部视图</span
-          ><input class="switch" id="show-local" type="checkbox" checked
-        /></label>
-      </div>
-      <div class="settings-group grouped">
-        <button class="setting-row" id="save-pose">
-          <span>暂存当前位置</span
-          ><svg class="icon" aria-hidden="true">
-            <use href="#chevron" />
-          </svg></button
-        ><label class="setting-row" for="start-pose"
-          ><span>起始点位</span
-          ><select id="start-pose" disabled>
-            <option value="hall">门厅入口</option>
-            <option value="desk">工位 A</option>
-          </select></label
-        >
-      </div>
-      <div class="settings-group grouped">
-<label class="setting-row" for="goal-yaw"
-          ><span>到达朝向（度）</span
-          ><input
-            id="goal-yaw"
-            type="number"
-            min="-180"
-            max="180"
-            step="15"
-            value="0" /></label
-        ><label class="setting-row" for="robot-radius"
-          ><span>车体半径（米）</span
-          ><input
-            id="robot-radius"
-            type="number"
-            min="0.2"
-            max="1.5"
-            step="0.05"
-            value="0.55"
-        /></label>
-      </div>
-      <details class="advanced">
-        <summary>地图处理与定位信息</summary>
-        <div class="grouped">
-          <label class="setting-row"
-            >采样间距（米）<input
-              id="sample"
-              type="number"
-              min="0.01"
-              max="1"
-              step="0.01"
-              value="0.05" /></label
-          ><label class="setting-row"
-            >栅格尺寸（米）<input
-              id="resolution"
-              type="number"
-              min="0.1"
-              max="0.5"
-              step="0.05"
-              value="0.3"
-          /></label>
-          <div class="setting-row"><span>匹配度</span><span>0.92</span></div>
-          <div class="setting-row">
-            <span>匹配误差</span><span>0.06 m</span>
-          </div>
-        </div>
-      </details>
-      <p class="sheet-note">设置只作用于当前界面演示。</p>
     </dialog>
     <dialog id="project-dialog">
       <div class="sheet-header">
@@ -694,6 +595,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=23"></script>
+    <script type="module" src="app.js?v=24"></script>
   </body>
 </html>

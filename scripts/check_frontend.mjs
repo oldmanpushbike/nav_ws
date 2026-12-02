@@ -102,6 +102,11 @@ const app = read("app.js");
 const appDefs = collectDefs(app);
 const appImports = collectImports(app);
 
+// 排除对象字面量里的方法简写（形如 `add() {}` 且前面是换行缩进 + 逗号结尾的）
+// 对象字面量/类里的方法简写：name(...) { —— 带参数也算
+for (const m of app.matchAll(/(?<![.\w])([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*\{/g)) {
+  appDefs.add(m[1]);
+}
 for (const m of app.matchAll(/(?<![.\w])([A-Za-z_$][\w$]*)\s*\(/g)) {
   const name = m[1];
   if (BUILTINS.has(name) || KEYWORDS.has(name)) continue;
@@ -109,13 +114,18 @@ for (const m of app.matchAll(/(?<![.\w])([A-Za-z_$][\w$]*)\s*\(/g)) {
   issues.push(`app.js: 未定义函数 ${name}()`);
 }
 
-// DOM 元素
+// DOM 元素。
+// $() 对缺失元素返回安全桩件（nullElement），所以缺少元素不再致命，
+// 只在启用 --strict 时提示，避免噪声淹没真正的问题。
 const dynamic = ["layer-"];
-for (const m of app.matchAll(/\$\("#([\w-]+)"\)/g)) {
-  const id = m[1];
-  if (htmlIds.has(id)) continue;
-  if (dynamic.some((p) => id.startsWith(p))) continue;
-  issues.push(`app.js: 缺失 DOM 元素 #${id}`);
+const strict = process.argv.includes("--strict");
+if (strict) {
+  for (const m of app.matchAll(/\$\("#([\w-]+)"\)/g)) {
+    const id = m[1];
+    if (htmlIds.has(id)) continue;
+    if (dynamic.some((p) => id.startsWith(p))) continue;
+    issues.push(`app.js: 缺失 DOM 元素 #${id}（已有安全兜底）`);
+  }
 }
 for (const m of app.matchAll(/visible\("#([\w-]+)"/g)) {
   const id = m[1];

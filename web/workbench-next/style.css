@@ -2192,3 +2192,12 @@ body.map-fullscreen .map-fullscreen-hud {
   color: #b3261e;
 }
 .telemetry-box { display: none; }
+
+/* 日志弹层：占满可用高度，便于翻看 */
+.log-box-full {
+  max-height: 60vh;
+  min-height: 200px;
+  background: #f7f9fb;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}

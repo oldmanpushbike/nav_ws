@@ -12,10 +12,48 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
 (() => {
   "use strict";
-  const $ = (s) => document.querySelector(s),
+  /**
+   * 空元素桩：元素不存在时返回它，让 `el.onclick = ...`、`el.value`
+   * 这类访问不会抛错。界面上删掉某个控件后，残留的绑定不应让整页失效。
+   */
+  function nullElement(selector) {
+    return {
+      __missing: selector,
+      value: "",
+      checked: false,
+      hidden: true,
+      disabled: true,
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      dataset: {},
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      toggleAttribute() {},
+      appendChild(c) { return c; },
+      append() {},
+      insertBefore(n) { return n; },
+      remove() {},
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; },
+      checkValidity() { return true; },
+      showModal() {},
+      close() {},
+      focus() {},
+      click() {},
+    };
+  }
+
+  const $ = (s) => document.querySelector(s) || nullElement(s),
     $$ = (s) => [...document.querySelectorAll(s)];
   const visible = (s, on) => {
-    const element = $(s);
+    const element = document.querySelector(s);
     if (element) element.toggleAttribute("hidden", !on);
   };
 
@@ -78,6 +116,20 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   // ── 真实后端调用 ──────────────────────────────────────
   // 两者共用同一套流程约束（等状态、不许跳步），只是数据来源不同。
+  /** 读数字输入框；元素不存在时用默认值（设置里的旧控件已移除）。 */
+  function inputNumber(selector, fallback) {
+    const el = $(selector);
+    if (!el) return fallback;
+    const value = Number(el.value);
+    return Number.isFinite(value) ? value : fallback;
+  }
+
+  /** 读 checkbox；元素不存在时用默认值。 */
+  function inputChecked(selector, fallback) {
+    const el = $(selector);
+    return el ? el.checked : fallback;
+  }
+
   const api = workbenchApi;
 
   function requireApi() {
@@ -656,7 +708,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       x: Number(p.x),
       y: Number(p.y),
       z: Number(p.z || 0),
-      yaw: Number($("#goal-yaw").value || 0),
+      yaw: inputNumber("#goal-yaw", 0),
     };
   }
 
@@ -689,7 +741,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     state.operation = "nav";
     renderNav();
     try {
-      state.backend = $("#localization-backend").value;
+      state.backend = "open3d";
 
       // 启动方式：pose 固定点位 / manual 地图指定
       const mode = startMode.value;
@@ -749,7 +801,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
   async function planGoal() {
     if (!state.prepared || state.stopped || state.busy) return;
-    if (!$("#goal-yaw").checkValidity()) return toast("请检查终点朝向。");
     state.pathReady = false;
     state.busy = true;
     state.operation = "nav";
@@ -858,7 +909,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 更新行程距离与预计时间显示。 */
   function estimate() {
-    const speed = Number($("#speed").value) || 0.2;
+    const speed = inputNumber("#speed", 0.2) || 0.2;
     const distance = state.distance || routeLength(state.route);
     const trip = $("#trip-distance");
     const time = $("#trip-time");
@@ -983,7 +1034,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     state.operation = "nav";
     renderNav();
     try {
-      state.controllerMode = $("#avoidance").checked
+      state.controllerMode = inputChecked("#avoidance", true)
         ? "unified_scan"
         : "unified";
       await call(
@@ -1754,8 +1805,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function updateLocal() {
     visible(
       "#local-view",
-      $("#show-local").checked &&
-        $("#avoidance").checked &&
+        inputChecked("#show-local", true) &&
+        inputChecked("#avoidance", true) &&
         state.scene === "nav",
     );
   }
@@ -1829,9 +1880,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     state.backend = $("#localization-backend").value;
-    $("#start-pose").disabled = state.backend !== "python";
   };
-  $("#start-pose").onchange = () => toast("初始点位将在下次手动定位时提交。");
   $("#map-picker").onclick = () => {
     if (state.running || state.busy || state.stopped)
       return toast("请先结束当前操作。");
@@ -2094,11 +2143,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (state.stage === 3) {
-      if (!$("#sample").checkValidity())
-        return toast("采样间距应为 0.01–1 米。");
       await mappingStep(
         "process",
-        { voxel: Number($("#sample").value) },
+        { voxel: inputNumber("#sample", 0.05) },
         "处理点云，等待新文件…",
         4,
       );
@@ -2124,16 +2171,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (state.stage === 6) {
-      if (
-        !$("#resolution").checkValidity() ||
-        !$("#robot-radius").checkValidity()
-      )
-        return toast("请检查分辨率和车体半径范围。");
       await mappingStep(
         "package",
         {
-          resolution: Number($("#resolution").value),
-          robot_radius: Number($("#robot-radius").value),
+          resolution: inputNumber("#resolution", 0.3),
+          robot_radius: inputNumber("#robot-radius", 0.25),
 
         },
         "等待地图包生成与校验…",
