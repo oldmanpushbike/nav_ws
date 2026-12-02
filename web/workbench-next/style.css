@@ -2122,3 +2122,15 @@ body.map-fullscreen .map-fullscreen-hud {
   color: var(--text);
 }
 .map-empty small { font-size: 12.5px; }
+
+/* 地图指定初始位置 */
+.loc-manual-pick {
+  padding: 0 16px 10px;
+  border-top: 1px solid var(--line);
+}
+.loc-manual-pick[hidden] { display: none; }
+.loc-manual-pick .list-action {
+  width: 100%;
+  justify-content: center;
+  margin-top: 10px;
+}

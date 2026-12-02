@@ -128,15 +128,25 @@
             <label class="setting-row loc-start-mode" for="start-mode">
               <span>启动方式</span>
               <select id="start-mode">
-                <option value="auto">自动匹配（默认）</option>
                 <option value="pose">从固定点位启动</option>
-                <option value="manual">在地图上指定位姿</option>
+                <option value="manual">在地图上指定位置</option>
               </select>
             </label>
-            <label class="setting-row loc-pose-pick" for="start-pose-select" hidden>
+            <label class="setting-row loc-pose-pick" for="start-pose-select">
               <span>固定点位</span>
               <select id="start-pose-select"></select>
             </label>
+
+            <!-- 地图指定：点这个按钮进入选点模式，在 3D 里点地面 -->
+            <div class="loc-manual-pick" id="loc-manual-pick" hidden>
+              <button class="list-action" id="pick-start-pose">
+                <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
+                在地图上指定位置
+              </button>
+              <p class="pose-hint" id="start-pose-picked">
+                还没有指定位置，点上方按钮后在地图上点一下。
+              </p>
+            </div>
 
             <div class="loc-actions">
               <button class="primary" id="start-localization">启动定位</button>
@@ -693,6 +703,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=12"></script>
+    <script type="module" src="app.js?v=13"></script>
   </body>
 </html>

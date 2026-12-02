@@ -608,6 +608,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function handleMapPick(point) {
     if (!state.picking) return;
     setPicking(false);
+
+    // 目标不同：指定初始位置 vs 选导航目的地
+    if (state.pickTarget === "start-pose") {
+      state.pickTarget = "";
+      pickedStartPose = { x: point.x, y: point.y, z: 0 };
+      updatePickedStartPose();
+      // 用当前朝向设置作为初始朝向
+      toast(`已指定起始位置 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})`);
+      return;
+    }
+
     state.goalPoint = { x: point.x, y: point.y, z: 0 };
     state.goal = "picked";
     goals.picked = { name: "地图选点", ...state.goalPoint };
@@ -667,21 +678,34 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     try {
       state.backend = $("#localization-backend").value;
 
-      // 启动方式：auto 自动匹配 / pose 固定点位 / manual 地图指定
+      // 启动方式：pose 固定点位 / manual 地图指定
       const mode = startMode.value;
       let poseId = null;
+      let manualPose = null;
+
       if (mode === "pose") {
         poseId = startPoseSelect.value;
         if (!poseId) throw new Error("请先选择一个固定点位");
       } else if (mode === "manual") {
-        // 手动方式需要先选位置，交给后续的初始化提交
-        poseId = null;
+        if (!pickedStartPose) {
+          throw new Error("请先在地图上指定起始位置");
+        }
+        manualPose = {
+          x: pickedStartPose.x,
+          y: pickedStartPose.y,
+          z: 0,
+          yaw: Number($("#start-yaw").value || 0) * Math.PI / 180,
+        };
       }
 
       await call(
         "localize",
-        { backend: state.backend, pose_id: poseId || undefined },
-        poseId ? "从固定点位启动定位…" : "启动定位…",
+        {
+          backend: state.backend,
+          pose_id: poseId || undefined,
+          manual_pose: manualPose || undefined,
+        },
+        poseId ? "从固定点位启动定位…" : "按指定位置启动定位…",
       );
       state.localized = true;
       // 必须等后端报告定位有效，不能只看请求成功
@@ -689,20 +713,16 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         (s) => (s.localization && s.localization.accepted) || s.mode === "idle",
         { timeout: 30000 },
       );
-      if (state.backend === "python" || mode === "manual") {
-        // 手动方式或 python 后端需要显式提交初值
-        const p = goals[$("#start-pose").value] || { x: 680, y: 395 };
-        await call(
-          "initialpose",
-          { manual_pose: { ...mapPose(p), yaw: Number($("#start-yaw").value) } },
-          "提交初值，等待重新匹配…",
-        );
-        showRobot(p.x, p.y);
+      // 定位算法给出 accepted 就算通过，不再要求人工勾选核对
+      state.confirmed = Boolean(
+        (await api.status()).localization &&
+        (await api.status()).localization.accepted,
+      );
+      if (state.confirmed) {
+        setStatus("定位已通过，可以开始导航");
+      } else {
+        setStatus("定位尚未通过，请检查初值或换个位置");
       }
-      $("#alignment-confirm").checked = false;
-      $("#alignment-start").disabled = true;
-      $("#alignment-dialog").showModal();
-      setStatus("请核对位置与朝向");
     } catch (error) {
       clearPreparation();
       toast(error.message);
@@ -907,7 +927,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (!state.prepared) {
-      $("#alignment-dialog").showModal();
+      // 定位已通过，这一步启动导航栈并使能机器人
+      if (!window.confirm(
+        "开始导航会启动导航栈并请求使能机器狗，机器人将能接受控制指令。\n\n" +
+        "请确认急停在手、场地安全。继续？")) {
+        return;
+      }
+      await startNavigationService();
       return;
     }
     if (!state.pathReady) {
@@ -924,11 +950,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     clearPreparation();
     setStatus("定位与导航已结束（模拟）");
   };
-  $("#alignment-confirm").onchange = () =>
-    ($("#alignment-start").disabled = !$("#alignment-confirm").checked);
-  $("#alignment-start").onclick = async () => {
-    if (!$("#alignment-confirm").checked || state.stopped || state.busy) return;
-    $("#alignment-dialog").close();
+  async function startNavigationService() {
+    if (state.stopped || state.busy) return;
     state.confirmed = true;
     state.busy = true;
     state.operation = "nav";
@@ -1307,11 +1330,40 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   const startPoseSelect = $("#start-pose-select");
   const posePickRow = $(".loc-pose-pick");
 
+  //: 地图指定的初始位姿（3D 里点出来的）
+  let pickedStartPose = null;
+
   function syncStartMode() {
     const mode = startMode.value;
     if (posePickRow) posePickRow.hidden = mode !== "pose";
+    const manualBox = $("#loc-manual-pick");
+    if (manualBox) manualBox.hidden = mode !== "manual";
     if (mode === "pose") fillStartPoseOptions();
   }
+
+  function updatePickedStartPose() {
+    const label = $("#start-pose-picked");
+    if (!label) return;
+    if (!pickedStartPose) {
+      label.textContent = "还没有指定位置，点上方按钮后在地图上点一下。";
+      label.className = "pose-hint";
+      return;
+    }
+    label.textContent =
+      `已指定：x ${pickedStartPose.x.toFixed(2)}  y ${pickedStartPose.y.toFixed(2)}`;
+    label.className = "pose-hint";
+  }
+
+  $("#pick-start-pose").onclick = () => {
+    if (!state.projectName) return toast("请先加载地图");
+    if (view3d) {
+      setPicking(true);
+      state.pickTarget = "start-pose";
+      if ($("#pick-notice")) {
+        $("#pick-notice").textContent = "点地图上的地面，指定机器人起始位置";
+      }
+    }
+  };
 
   function fillStartPoseOptions() {
     const current = startPoseSelect.value;
@@ -1360,11 +1412,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       const snapshot = await api.status();
       applyLiveLocalization(snapshot.localization);
 
+      // 定位算法给出 accepted 即视为通过，直接解锁后续步骤
       const accepted = Boolean(snapshot.localization && snapshot.localization.accepted);
       if (accepted && !state.confirmed && !state.busy) {
-        // 后端说定位有效，提示用户可以确认
-        $("#alignment-confirm").checked = false;
-        $("#alignment-start").disabled = false;
+        state.confirmed = true;
+        renderNav();
+        setStatus("定位已通过，可以开始导航");
+      } else if (!accepted && state.confirmed && snapshot.mode === "localizing") {
+        // 定位重新失效：收回确认，避免在错误位姿上继续
+        state.confirmed = false;
+        renderNav();
+        setStatus("定位已失效，请重新定位");
       }
       renderLiveBar(snapshot);
       renderServiceStatus(snapshot);
