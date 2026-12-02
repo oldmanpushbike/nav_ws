@@ -2134,3 +2134,21 @@ body.map-fullscreen .map-fullscreen-hud {
   justify-content: center;
   margin-top: 10px;
 }
+
+/* 朝向输入 */
+.yaw-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.yaw-field input {
+  width: 72px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 14px;
+  text-align: right;
+  color: var(--text);
+}
+.yaw-unit { color: var(--secondary); font-size: 13px; }

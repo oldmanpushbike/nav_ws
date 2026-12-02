@@ -137,12 +137,25 @@
               <select id="start-pose-select"></select>
             </label>
 
-            <!-- 地图指定：点这个按钮进入选点模式，在 3D 里点地面 -->
+            <!-- 地图指定：位置与朝向都要给，ICP 需要完整初值 -->
             <div class="loc-manual-pick" id="loc-manual-pick" hidden>
               <button class="list-action" id="pick-start-pose">
                 <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
-                在地图上指定位置
+                在地图上指定位置与朝向
               </button>
+              <label class="setting-row" for="start-yaw">
+                <span>朝向</span>
+                <span class="yaw-field">
+                  <input
+                    id="start-yaw"
+                    type="number"
+                    min="-180"
+                    max="180"
+                    step="15"
+                    value="0"
+                  /><span class="yaw-unit">°</span>
+                </span>
+              </label>
               <p class="pose-hint" id="start-pose-picked">
                 还没有指定位置，点上方按钮后在地图上点一下。
               </p>
@@ -573,16 +586,7 @@
         >
       </div>
       <div class="settings-group grouped">
-        <label class="setting-row" for="start-yaw"
-          ><span>初始朝向（度）</span
-          ><input
-            id="start-yaw"
-            type="number"
-            min="-180"
-            max="180"
-            step="15"
-            value="0" /></label
-        ><label class="setting-row" for="goal-yaw"
+<label class="setting-row" for="goal-yaw"
           ><span>到达朝向（度）</span
           ><input
             id="goal-yaw"
@@ -703,6 +707,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=13"></script>
+    <script type="module" src="app.js?v=14"></script>
   </body>
 </html>

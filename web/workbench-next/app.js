@@ -612,10 +612,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     // 目标不同：指定初始位置 vs 选导航目的地
     if (state.pickTarget === "start-pose") {
       state.pickTarget = "";
-      pickedStartPose = { x: point.x, y: point.y, z: 0 };
+      const yawDeg = Number($("#start-yaw").value || 0);
+      pickedStartPose = { x: point.x, y: point.y, z: 0, yawDeg };
       updatePickedStartPose();
-      // 用当前朝向设置作为初始朝向
-      toast(`已指定起始位置 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})`);
+      drawStartPoseMarker();
+      toast(`已指定位置 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})，` +
+            `朝向 ${yawDeg}°`);
       return;
     }
 
@@ -690,6 +692,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         if (!pickedStartPose) {
           throw new Error("请先在地图上指定起始位置");
         }
+        // yaw 必须一起传：ICP 只靠位置无法确定朝向
         manualPose = {
           x: pickedStartPose.x,
           y: pickedStartPose.y,
@@ -1338,7 +1341,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (posePickRow) posePickRow.hidden = mode !== "pose";
     const manualBox = $("#loc-manual-pick");
     if (manualBox) manualBox.hidden = mode !== "manual";
-    if (mode === "pose") fillStartPoseOptions();
+    if (mode === "pose") {
+      fillStartPoseOptions();
+      if (view3d) view3d.clearStartPoseMarker();
+    } else if (mode === "manual") {
+      drawStartPoseMarker();
+    }
   }
 
   function updatePickedStartPose() {
@@ -1349,10 +1357,27 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       label.className = "pose-hint";
       return;
     }
+    const yaw = Number($("#start-yaw").value || 0);
     label.textContent =
-      `已指定：x ${pickedStartPose.x.toFixed(2)}  y ${pickedStartPose.y.toFixed(2)}`;
+      `已指定：x ${pickedStartPose.x.toFixed(2)}  y ${pickedStartPose.y.toFixed(2)}  ` +
+      `朝向 ${yaw}°`;
     label.className = "pose-hint";
   }
+
+  /** 把当前指定的位置与朝向画到 3D 里。 */
+  function drawStartPoseMarker() {
+    if (!view3d) return;
+    if (!pickedStartPose) {
+      view3d.clearStartPoseMarker();
+      return;
+    }
+    const yawRad = Number($("#start-yaw").value || 0) * Math.PI / 180;
+    view3d.setStartPoseMarker(
+      pickedStartPose.x, pickedStartPose.y, 0, yawRad);
+  }
+
+  const startYawInput = $("#start-yaw");
+  if (startYawInput) startYawInput.oninput = drawStartPoseMarker;
 
   $("#pick-start-pose").onclick = () => {
     if (!state.projectName) return toast("请先加载地图");
