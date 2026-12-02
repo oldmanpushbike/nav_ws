@@ -457,6 +457,30 @@
             <button class="primary" id="release-stop">返回检查</button>
           </div>
         </div>
+
+        <!-- 常驻状态栏：诊断信息不该藏起来，出问题时第一眼要看得到 -->
+        <div class="live-bar" id="live-bar">
+          <div class="lb-item" id="lb-loc">
+            <i class="lb-dot"></i>
+            <span class="lb-k">定位</span>
+            <span class="lb-v">未启动</span>
+          </div>
+          <div class="lb-item" id="lb-cloud">
+            <i class="lb-dot"></i>
+            <span class="lb-k">雷达</span>
+            <span class="lb-v">—</span>
+          </div>
+          <div class="lb-item" id="lb-rate">
+            <span class="lb-k">频率</span>
+            <span class="lb-v">—</span>
+          </div>
+          <div class="lb-item" id="lb-pose">
+            <span class="lb-k">位姿</span>
+            <span class="lb-v mono">—</span>
+          </div>
+          <button class="lb-expand" id="lb-expand" aria-label="展开详情"
+                  title="展开详情">⋯</button>
+        </div>
       </section>
     </main>
     <dialog id="settings-dialog">
@@ -663,6 +687,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=10"></script>
+    <script type="module" src="app.js?v=11"></script>
   </body>
 </html>

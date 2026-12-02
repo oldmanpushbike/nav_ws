@@ -1358,6 +1358,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         $("#alignment-confirm").checked = false;
         $("#alignment-start").disabled = false;
       }
+      renderLiveBar(snapshot);
       renderServiceStatus(snapshot);
       renderTelemetry(snapshot);
 
@@ -1379,6 +1380,72 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (pollTimer) return;
     pollTimer = setInterval(pollStatus, 1000);
     pollStatus();
+  }
+
+  // ── 常驻实时状态栏 ────────────────────────────────────
+  /** 把 /api/status 的关键指标塞进底部状态条，每秒刷新。 */
+  function renderLiveBar(snapshot) {
+    const loc = snapshot.localization || {};
+    const cloud = snapshot.cloud || {};
+    const pose = snapshot.odometry || {};
+
+    // 定位
+    const locItem = $("#lb-loc");
+    if (locItem) {
+      const dot = locItem.querySelector(".lb-dot");
+      const value = locItem.querySelector(".lb-v");
+      const accepted = Boolean(loc.accepted);
+      const fitness = Number(loc.fitness || 0);
+      let text = "未启动";
+      let kind = "";
+      if (accepted) {
+        text = `已接受 ${fitness.toFixed(2)}`;
+        kind = "ok";
+      } else if (fitness > 0) {
+        text = `未通过 ${fitness.toFixed(2)}`;
+        kind = fitness > 0.5 ? "warn" : "bad";
+      } else if (snapshot.mode === "localizing") {
+        text = "等待匹配";
+        kind = "warn";
+      }
+      value.textContent = text;
+      value.className = "lb-v" + (kind ? " " + kind : "");
+      if (dot) dot.className = "lb-dot" + (kind ? " " + kind : "");
+    }
+
+    // 雷达点云
+    const cloudItem = $("#lb-cloud");
+    if (cloudItem) {
+      const dot = cloudItem.querySelector(".lb-dot");
+      const value = cloudItem.querySelector(".lb-v");
+      const fresh = Boolean(cloud.fresh);
+      value.textContent = cloud.count
+        ? `${cloud.count.toLocaleString()} 点`
+        : "无数据";
+      value.className = "lb-v" + (fresh ? " ok" : cloud.count ? " warn" : "");
+      if (dot) dot.className = "lb-dot" + (fresh ? " ok" : cloud.count ? " warn" : "");
+    }
+
+    // 频率
+    const rate = $("#lb-rate .lb-v");
+    if (rate) {
+      const hz = Number(cloud.hz || 0);
+      rate.textContent = hz ? `${hz.toFixed(1)} Hz` : "—";
+      rate.className = "lb-v" + (hz >= 5 ? " ok" : hz > 0 ? " warn" : "");
+    }
+
+    // 位姿
+    const poseValue = $("#lb-pose .lb-v");
+    if (poseValue) {
+      if (pose.x !== undefined && pose.x !== null) {
+        poseValue.textContent =
+          `${Number(pose.x).toFixed(1)}, ${Number(pose.y).toFixed(1)}`;
+        poseValue.className = "lb-v mono" + (pose.fresh ? " ok" : " warn");
+      } else {
+        poseValue.textContent = "—";
+        poseValue.className = "lb-v mono";
+      }
+    }
   }
 
   // ── 服务监测与遥测 ────────────────────────────────────
@@ -1600,12 +1667,30 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     $("#show-local").checked = false;
     updateLocal();
   };
+  const expandLiveBar = async () => {
+    $("#settings-dialog").showModal();
+    if (!api) return;
+    try {
+      const snapshot = await api.status();
+      renderServiceStatus(snapshot);
+      renderTelemetry(snapshot);
+      renderLogs(snapshot);
+    } catch (error) {
+      console.info("[workbench] 详情读取失败", error);
+    }
+  };
+  const expandButton = $("#lb-expand");
+  if (expandButton) expandButton.onclick = expandLiveBar;
+
   $("#settings-button").onclick = async () => {
     $("#settings-dialog").showModal();
     // 打开时立刻刷一次，不用等下一个轮询周期
     if (!api) return;
     try {
-      renderLogs(await api.status());
+      const snapshot = await api.status();
+      renderServiceStatus(snapshot);
+      renderTelemetry(snapshot);
+      renderLogs(snapshot);
     } catch (error) {
       console.info("[workbench] 日志读取失败", error);
     }
