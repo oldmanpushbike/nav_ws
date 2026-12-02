@@ -1081,13 +1081,22 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   $$("[data-goal]").forEach(
     (b) => (b.onclick = () => selectGoal(b.dataset.goal, b)),
   );
-  function setScene(scene) {
+  /**
+   * 切换场景。
+   * @param {string} scene
+   * @param {{force?: boolean}} options force 用于程序化切换（如刷新后
+   *   发现后端在建图），跳过「请先结束建图」这类交互拦截。
+   */
+  function setScene(scene, options = {}) {
+    const force = Boolean(options.force);
     if (scene === state.scene) return;
-    if (state.stopped || state.busy) return toast("请先完成当前操作。");
-    if (state.running) return toast("请先停止导航。");
-    if ([1, 2].includes(state.stage))
-      return toast("请先结束建图并保留或放弃点云。");
-    clearPreparation();
+    if (!force) {
+      if (state.stopped || state.busy) return toast("请先完成当前操作。");
+      if (state.running) return toast("请先停止导航。");
+      if ([1, 2].includes(state.stage))
+        return toast("请先结束建图并保留或放弃点云。");
+    }
+    if (!force) clearPreparation();
     state.scene = scene;
     $$("[data-scene]").forEach((b) => {
       b.classList.toggle("selected", b.dataset.scene === scene);
@@ -1566,6 +1575,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         renderNav();
         setStatus("定位已失效，请重新定位");
       }
+      syncStageFromMode(snapshot);
       renderLiveBar(snapshot);
       // 实时按钮的绿点跟随点云新鲜度，停掉建图后自动变灰
       const liveButton = $('[data-view="live"]');
@@ -1599,6 +1609,47 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function setMapEmpty(empty) {
     const panel = $("#map-empty");
     if (panel) panel.hidden = !empty;
+  }
+
+  // ── 用后端 mode 校准本地阶段 ──────────────────────────
+  /**
+   * 刷新页面后本地状态全丢，但后端可能还在建图或定位。
+   * 原工作台就是靠 `s.mode !== 'idle'` 控制按钮可用性，这里照做：
+   *
+   *   idle       → 可以点「开始建图」
+   *   mapping    → 只能点「结束建图」
+   *   localizing → 只能点「停止定位」
+   *
+   * 同时把本地 stage 拉回与后端一致，避免界面显示「启动建图」
+   * 而实际后端正在建图、点了报「任务已在进行中」。
+   */
+  function syncStageFromMode(snapshot) {
+    const mode = snapshot.mode || "idle";
+    state.backendMode = mode;
+
+    const mappingBusy = mode === "mapping";
+    const localizing = mode === "localizing";
+
+    // 建图：进入 mapping 就把阶段拨到「录制中」，离开则回 idle
+    if (mappingBusy && state.stage !== 1) {
+      state.stage = 1;
+      state.mappingBusy = true;
+      // 刷新后如果后端还在建图，自动切到建图场景，用户不用自己找
+      if (state.scene !== "map") setScene("map", { force: true });
+      updateMapping();
+    } else if (!mappingBusy && state.mappingBusy) {
+      // 后端已停止建图（用户点了结束或在别处停掉）
+      state.mappingBusy = false;
+      if (state.stage === 1) state.stage = 0;
+      updateMapping();
+    }
+
+    // 定位：后端在定位就标记已启动；后端完全不忙时清掉这个标记
+    if (localizing) {
+      state.locStarted = true;
+    } else if (mode === "idle" && state.locStarted && !state.localized) {
+      state.locStarted = false;
+    }
   }
 
   // ── 常驻实时状态栏 ────────────────────────────────────
@@ -2029,10 +2080,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     $("#mapping-title").textContent = copy[0];
     $("#mapping-description").textContent = copy[1];
     $("#mapping-action").textContent = state.busy ? "处理中…" : copy[2];
+    // 建图中（stage 1）只能点「结束建图」，其余阶段按各自条件
     $("#mapping-action").disabled =
       state.stopped ||
       state.busy ||
-      (state.stage === 5 && !$("#ground-confirm").checked);
+      (state.stage === 5 && !$("#ground-confirm").checked) ||
+      (state.backendMode === "localizing");
     const active = state.stage <= 2 ? 0 : state.stage <= 6 ? 1 : 2;
     $$(".mapping-steps li").forEach((li, i) => {
       li.classList.toggle("current", i === active);
@@ -2294,5 +2347,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   $("#current-map").textContent = "未选择";
   setMapEmpty(true);
   startPolling();
+  // 立刻拉一次，避免刷新后头一秒按钮状态是错的
+  pollStatus();
   setStatus("正在连接后端与 rosbridge…");
 })();
