@@ -9,6 +9,21 @@ if [ -z "${SKIP_ROS_SETUP:-}" ] && [ -f /opt/ros/jazzy/setup.bash ]; then
   source /opt/ros/jazzy/setup.bash
   [ -f install/setup.bash ] && source install/setup.bash
 fi
-ARGS=(--port "${PORT:-8091}" --host "${HOST:-0.0.0.0}")
+PORT="${PORT:-8091}"
+
+# 端口被占时给出可操作的提示，而不是抛 Python traceback
+if ss -ltn 2>/dev/null | grep -q ":${PORT}\b"; then
+  echo "端口 ${PORT} 已被占用：" >&2
+  ss -ltnp 2>/dev/null | grep ":${PORT}\b" >&2 || true
+  if systemctl --user is-active --quiet go2w-workbench 2>/dev/null; then
+    echo "" >&2
+    echo "看起来是 systemd 托管的实例在跑。二选一：" >&2
+    echo "  改用服务管理：  systemctl --user restart go2w-workbench" >&2
+    echo "  要手动启动：    bash scripts/stop_workbench_next.sh && bash $0" >&2
+  fi
+  exit 1
+fi
+
+ARGS=(--port "${PORT}" --host "${HOST:-0.0.0.0}")
 [ "${NO_ROS:-0}" = "1" ] && ARGS+=(--no-ros)
 exec python3 -m workbench.main "${ARGS[@]}"
