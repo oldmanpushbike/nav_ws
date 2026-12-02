@@ -115,10 +115,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       }
       return byName.name;
     }
-    // 未选择时取第一个可导航的；都没有则报错，不静默降级
-    const usable = projectCache.find((p) => p.nav_ready) || projectCache[0];
-    state.projectName = usable.name;
-    return usable.name;
+    // 必须由用户显式选择，不替用户挑第一张图
+    throw new Error("请先在「当前地图」里选择并加载一张地图");
   }
 
   /** 用后端数据渲染地图选择列表。 */
@@ -580,6 +578,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 加载项目静态地图到 3D 视图。 */
   async function loadStaticMap() {
     if (!api || !view3d) return;
+    if (!state.projectName) {
+      // 还没选地图：清空视图，显示占位提示
+      view3d.setStaticCloud(null);
+      view3d.clearCompareCloud();
+      setMapEmpty(true);
+      return;
+    }
     try {
       const project = await currentProject();
       const parsed = await RosBridge.fetchPcd(
@@ -587,6 +592,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       );
       view3d.setStaticCloud(parsed);
       view3d.resetView();
+      setMapEmpty(false);
       await loadLayers();
       toast(`已加载地图：${parsed.count.toLocaleString()} 点`);
     } catch (error) {
@@ -1185,10 +1191,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   async function loadPoses() {
-    if (!api) {
+    if (!api || !state.projectName) {
       poseCache = [];
       poseStale = false;
       renderPoseList();
+      fillStartPoseOptions();
+      renderGoalList();
       return;
     }
     try {
@@ -1380,6 +1388,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (pollTimer) return;
     pollTimer = setInterval(pollStatus, 1000);
     pollStatus();
+  }
+
+  /** 未加载地图时显示占位提示。 */
+  function setMapEmpty(empty) {
+    const panel = $("#map-empty");
+    if (panel) panel.hidden = !empty;
   }
 
   // ── 常驻实时状态栏 ────────────────────────────────────
@@ -1764,6 +1778,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     await loadStaticMap();
     await loadPoses();
     setStatus(`已加载 ${project.name}，需重新定位`);
+    toast(`已加载 ${project.name}`);
   };
   $("#save-pose").onclick = () => {
     if (!state.confirmed || state.stopped)
@@ -2092,11 +2107,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   initView3D();
   initRosbridge();
   renderNav();
-  refreshProjects().then(async () => {
+  refreshProjects().then(() => {
     renderProjectList();
-    await loadPoses();
-    await loadStaticMap();
+    // 不自动加载地图：进去是空的，等用户选并点「加载地图」
   });
+  $("#current-map").textContent = "未选择";
+  setMapEmpty(true);
   startPolling();
   setStatus("正在连接后端与 rosbridge…");
 })();

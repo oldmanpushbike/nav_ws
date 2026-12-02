@@ -2094,3 +2094,31 @@ body.map-fullscreen .map-fullscreen-hud {
   .lb-k { display: none; }
   .lb-item { gap: 5px; }
 }
+
+/* 未加载地图时的占位提示 */
+.map-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: none;
+  color: var(--secondary);
+  z-index: 1;
+}
+.map-empty[hidden] { display: none; }
+.map-empty .icon {
+  width: 40px;
+  height: 40px;
+  opacity: 0.35;
+  margin-bottom: 4px;
+}
+.map-empty p {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text);
+}
+.map-empty small { font-size: 12.5px; }

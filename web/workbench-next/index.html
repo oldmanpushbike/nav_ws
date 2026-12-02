@@ -304,6 +304,12 @@
         >
           <!-- 3D 视图由 map3d.js 挂载到这里 -->
           <div id="map3d" class="map3d" aria-label="三维地图视图"></div>
+          <!-- 未选择地图时的提示 -->
+          <div class="map-empty" id="map-empty">
+            <svg class="icon" aria-hidden="true"><use href="#map" /></svg>
+            <p>还没有加载地图</p>
+            <small>点左上角「当前地图」选择并加载</small>
+          </div>
           <div class="map-top-tools">
             <div
               class="segmented view-options"
@@ -687,6 +693,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=11"></script>
+    <script type="module" src="app.js?v=12"></script>
   </body>
 </html>
