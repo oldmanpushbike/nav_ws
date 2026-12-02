@@ -330,6 +330,14 @@
                 点云</button
               ><button data-view="grid" aria-pressed="false">栅格</button>
             </div>
+
+            <!-- 数据源切换：静态地图 / 实时雷达 / 两者叠加 -->
+            <div class="segmented view-source" role="group" aria-label="数据源">
+              <button class="selected" data-source="map" aria-pressed="true">
+                地图</button
+              ><button data-source="live" aria-pressed="false">实时</button
+              ><button data-source="both" aria-pressed="false">叠加</button>
+            </div>
             <button
               class="floating-button"
               id="layers-button"
@@ -595,6 +603,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=24"></script>
+    <script type="module" src="app.js?v=25"></script>
   </body>
 </html>

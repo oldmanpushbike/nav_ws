@@ -2201,3 +2201,22 @@ body.map-fullscreen .map-fullscreen-hud {
   border-radius: 10px;
   border: 1px solid var(--line);
 }
+
+/* 数据源切换：地图 / 实时 / 叠加 */
+.view-source button[data-source="live"] {
+  position: relative;
+}
+.view-source button[data-source="live"]::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c9d2dc;
+}
+.view-source button[data-source="live"].has-data::after {
+  background: var(--green);
+  box-shadow: 0 0 0 2px rgba(52, 164, 108, 0.25);
+}
