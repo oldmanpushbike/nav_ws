@@ -615,26 +615,16 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
     // 目标不同：指定初始位置 vs 选导航目的地
     if (state.pickTarget === "start-pose") {
-      // 拖动中持续更新预览；松手才定稿
-      if (point.dragging) {
-        pickedStartPose = {
-          x: point.x, y: point.y, z: 0,
-          yawRad: point.yaw ?? pickedStartPose?.yawRad ?? 0,
-        };
-        updatePickedStartPose();
-        drawStartPoseMarker();
-        return;
-      }
-
-      // 松手完成
-      state.pickTarget = "";
-      setPicking(false);
-      const yawRad = point.yaw ?? pickedStartPose?.yawRad ?? 0;
-      pickedStartPose = { x: point.x, y: point.y, z: 0, yawRad };
+      // 位置与朝向只在拖动过程中更新，松手不提交。
+      // 用户可能想多拖几次调整，所以选点模式保持，直到点「完成」。
+      pickedStartPose = {
+        x: point.x,
+        y: point.y,
+        z: 0,
+        yawRad: point.yaw ?? pickedStartPose?.yawRad ?? 0,
+      };
       updatePickedStartPose();
       drawStartPoseMarker();
-      toast(`位置 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})，` +
-            `朝向 ${(yawRad * 180 / Math.PI).toFixed(0)}°`);
       return;
     }
 
@@ -1090,7 +1080,28 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     renderNav();
     setPicking(true);
   };
-  $("#cancel-pick").onclick = () => setPicking(false);
+  $("#cancel-pick").onclick = () => {
+    setPicking(false);
+    const finish = $("#finish-pick");
+    if (finish) finish.hidden = true;
+  };
+
+  const finishPick = $("#finish-pick");
+  if (finishPick) {
+    finishPick.onclick = () => {
+      if (state.pickTarget === "start-pose" && !pickedStartPose) {
+        return toast("还没有指定位置");
+      }
+      state.pickTarget = "";
+      setPicking(false);
+      finishPick.hidden = true;
+      if (pickedStartPose) {
+        const yawDeg = (pickedStartPose.yawRad || 0) * 180 / Math.PI;
+        toast(`已确定位置 (${pickedStartPose.x.toFixed(2)}, ` +
+              `${pickedStartPose.y.toFixed(2)})，朝向 ${yawDeg.toFixed(0)}°`);
+      }
+    };
+  }
   // 视角控制交给 3D 视图（OrbitControls）
   $("#zoom-in").onclick = () => view3d && view3d.zoom(1);
   $("#zoom-out").onclick = () => view3d && view3d.zoom(-1);
@@ -1417,8 +1428,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       setPicking(true);
       const notice = $("#pick-notice-text");
       if (notice) {
-        notice.textContent = "按下定位置，拖动定朝向，松手完成";
+        notice.textContent = "按住定位置，拖动定朝向，拖好后点「完成」";
       }
+      const finish = $("#finish-pick");
+      if (finish) finish.hidden = false;
     }
   };
 

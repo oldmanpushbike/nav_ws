@@ -124,6 +124,19 @@ for (const m of app.matchAll(/visible\("#([\w-]+)"/g)) {
   }
 }
 
+// 3D 视图的方法调用必须在 map3d.js 里真的有定义。
+// 我删代码时不小心删掉过 setStartPoseMarker 等方法，静态检查没发现，
+// 到运行时才报「箭头没了」。
+const map3d = read("map3d.js");
+const map3dMethods = new Set(
+  [...map3d.matchAll(/^\s{2}([A-Za-z_$][\w$]*)\s*\(/gm)].map((m) => m[1]),
+);
+for (const m of app.matchAll(/view3d\.([A-Za-z_$][\w$]*)\s*\(/g)) {
+  if (!map3dMethods.has(m[1])) {
+    issues.push(`app.js: map3d.js 没有方法 ${m[1]}()`);
+  }
+}
+
 checkImports("app.js", app);
 for (const file of ["map3d.js", "rosbridge.js", "geometry.js", "api.js"]) {
   if (existsSync(join(ROOT, file))) checkImports(file, read(file));

@@ -497,6 +497,100 @@ export class MapView3D {
     this.groups.grid.visible = true;
   }
 
+  /**
+   * 指定初始位姿的标记：蓝色圆点 + 朝向箭头。
+   * 箭头方向跟着拖动实时变，比让人填角度数字直观。
+   */
+  setStartPoseMarker(x, y, z, yawRad) {
+    if (this.startPoseMarker) {
+      this.root.remove(this.startPoseMarker);
+      this.startPoseMarker.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) child.material.dispose();
+      });
+      this.startPoseMarker = null;
+    }
+    if (x === null || x === undefined) return;
+
+    const group = new THREE.Group();
+    group.position.set(x, y, z + 0.05);
+
+    const dot = new THREE.Mesh(
+      new THREE.CircleGeometry(0.3, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0x007aff, transparent: true, opacity: 0.6,
+        side: THREE.DoubleSide,
+      }),
+    );
+    group.add(dot);
+
+    // 箭头沿 +X，绕 Z 转到 yaw
+    const arrow = new THREE.Mesh(
+      new THREE.ConeGeometry(0.14, 0.6, 12),
+      new THREE.MeshBasicMaterial({ color: 0x007aff }),
+    );
+    arrow.rotation.z = -Math.PI / 2;
+    const pivot = new THREE.Group();
+    pivot.rotation.z = yawRad || 0;
+    arrow.position.set(0.5, 0, 0);
+    pivot.add(arrow);
+    group.add(pivot);
+
+    this.startPoseMarker = group;
+    this.root.add(group);
+  }
+
+  clearStartPoseMarker() {
+    this.setStartPoseMarker(null, null, 0, 0);
+  }
+
+  /** 高亮地面候选平面（绿色）。 */
+  setGroundCandidate(points) {
+    const existing = this.groups.grid.getObjectByName("ground-candidate");
+    if (existing) {
+      this.groups.grid.remove(existing);
+      existing.geometry.dispose();
+      existing.material.dispose();
+    }
+    if (!points || !points.length) return;
+
+    const positions = new Float32Array(points.length * 3);
+    points.forEach((p, i) => {
+      positions[i * 3] = p[0];
+      positions[i * 3 + 1] = p[1];
+      positions[i * 3 + 2] = p[2] + 0.03;
+    });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const material = new THREE.PointsMaterial({
+      color: 0x34c759, size: 0.12, transparent: true, opacity: 0.9,
+      sizeAttenuation: true,
+    });
+    const object = new THREE.Points(geometry, material);
+    object.name = "ground-candidate";
+    this.groups.grid.add(object);
+    this.groups.grid.visible = true;
+  }
+
+  /** 对比点云：与静态地图叠加，看处理前后差异。 */
+  setCompareCloud(parsed) {
+    this._replaceGroup(this.groups.compare, () => {
+      if (!parsed || !parsed.count) return [];
+      return [buildPoints(parsed.positions, parsed.count, {
+        size: 0.04,
+        colorLow: 0x2f9e44,
+        colorHigh: 0x8ce99a,
+        opacity: 0.5,
+      })];
+    });
+    this.groups.compare.visible = Boolean(parsed && parsed.count);
+  }
+
+  clearCompareCloud() {
+    this._replaceGroup(this.groups.compare, () => []);
+    this.groups.compare.visible = false;
+  }
+
   /** 机器人位姿（map 系）。yaw 为弧度。 */
   setRobotPose(x, y, z, yaw) {
     // ROS 系：yaw 绕 Z。机器人模型默认机头朝 +X，yaw=0 时方向一致。

@@ -104,16 +104,30 @@ const last2 = calls.pick[calls.pick.length - 1];
 check("向上拖动 yaw ≈ 90°", Math.abs(last2.yaw - Math.PI/2) < 0.05,
       `yaw=${(last2.yaw*180/Math.PI).toFixed(0)}°`);
 
-// 松手
+// 松手：只通知一次 dragging=false，不代表提交
 groundHit = { x: 3.0, y: 1.0, z: 0 };
 view._onPointerUp({ pointerId: 1 });
 const done = calls.pick[calls.pick.length - 1];
-check("松手标记完成", done.dragging === false);
+check("松手上报 dragging=false", done.dragging === false);
 check("松手保留位置", done.x === 3.0 && done.y === -1.0, `(${done.x}, ${done.y})`);
 check("松手保留朝向", Math.abs(done.yaw - Math.PI/2) < 0.05);
+check("松手后仍在选点模式", view.picking === true && view.controls.enabled === false);
+check("松手后可继续调整", view._dragOrigin === null,
+      "下一次按下应能重新开始");
 
+// 再拖一次：覆盖上一次的朝向（按下与移动要给不同的地面点）
+groundHit = { x: 6.0, y: 2.0, z: 0 };
+view._onPointerDown({ button: 0, clientX: 400, clientY: 300, pointerId: 2 });
+groundHit = { x: 8.0, y: 2.0, z: 0 };   // 向右 2m → yaw 0
+view._onPointerMove({ clientX: 460, clientY: 300, pointerId: 2 });
+const second = calls.pick[calls.pick.length - 1];
+check("重新拖动可改朝向", Math.abs(second.yaw) < 0.01,
+      `yaw=${(second.yaw*180/Math.PI).toFixed(0)}°`);
+view._onPointerUp({ pointerId: 2 });
+
+// 用户点「完成」后才退出选点
 view.setPicking(false);
-check("退出选点后恢复视角", view.controls.enabled === true);
+check("点完成后恢复视角", view.controls.enabled === true);
 
 console.log(`\n通过 ${pass}/${pass+fail}`);
 process.exit(fail ? 1 : 0);
