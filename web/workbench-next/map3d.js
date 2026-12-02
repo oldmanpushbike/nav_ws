@@ -278,7 +278,11 @@ export class MapView3D {
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
+    this._dragOrigin = null;      // 按下时的地面点，拖动时用来算朝向
+
     this.renderer.domElement.addEventListener("pointerdown", (e) => this._onPointerDown(e));
+    this.renderer.domElement.addEventListener("pointermove", (e) => this._onPointerMove(e));
+    this.renderer.domElement.addEventListener("pointerup", (e) => this._onPointerUp(e));
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(host);
@@ -575,20 +579,71 @@ export class MapView3D {
     this.renderer.domElement.style.cursor = enabled ? "crosshair" : "grab";
   }
 
-  _onPointerDown(event) {
-    if (!this.picking || event.button !== 0) return;
-    // 拖动视角时不触发选点
-    if (event.shiftKey) return;
-
+  /** 屏幕坐标 → 地面交点（ROS 系 x/y）。 */
+  _groundPointAt(event) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-
     const hits = this.raycaster.intersectObject(this.groundPlane);
-    if (!hits.length) return;
-    const point = hits[0].point;
-    this.onPick({ x: point.x, y: point.z, z: 0 });
+    if (!hits.length) return null;
+    // root 旋转过，用世界坐标反算回 ROS 的 (x, y, z)
+    const world = hits[0].point.clone();
+    this.root.worldToLocal(world);
+    return { x: world.x, y: world.y, z: 0 };
+  }
+
+  /**
+   * 选点交互照搬原工作台：**按下定位置，拖动定朝向，松手完成**。
+   *
+   * 单击也能用（朝向沿用上次），但拖一下更自然 —— yaw 靠鼠标方向
+   * 画出来，不用让人填角度数字。
+   */
+  _onPointerDown(event) {
+    if (!this.picking || event.button !== 0) return;
+    if (event.shiftKey) return;          // shift 留给旋转视角
+
+    const point = this._groundPointAt(event);
+    if (!point) return;
+
+    this._dragOrigin = point;
+    // 先只报位置，朝向等拖动
+    this.onPick({ ...point, yaw: null, dragging: true });
+    this.renderer.domElement.setPointerCapture(event.pointerId);
+  }
+
+  _onPointerMove(event) {
+    if (!this.picking || !this._dragOrigin) return;
+    const current = this._groundPointAt(event);
+    if (!current) return;
+
+    const dx = current.x - this._dragOrigin.x;
+    const dy = current.y - this._dragOrigin.y;
+    // 拖得太短不更新朝向，避免手抖
+    if (Math.hypot(dx, dy) < 0.2) return;
+
+    const yawRad = Math.atan2(dy, dx);
+    this._lastDraggedYaw = yawRad;
+    this.onPick({
+      x: this._dragOrigin.x,
+      y: this._dragOrigin.y,
+      z: 0,
+      yaw: yawRad,
+      dragging: true,
+    });
+  }
+
+  _onPointerUp(event) {
+    if (!this._dragOrigin) return;
+    const origin = this._dragOrigin;
+    this._dragOrigin = null;
+    try {
+      this.renderer.domElement.releasePointerCapture(event.pointerId);
+    } catch {
+      /* 没捕获成功时忽略 */
+    }
+    // 松手即完成，朝向已由拖动过程上报
+    this.onPick({ ...origin, yaw: this._lastDraggedYaw ?? null, dragging: false });
   }
 
   // ── 内部 ──────────────────────────────────────────────

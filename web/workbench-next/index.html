@@ -143,21 +143,8 @@
                 <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
                 在地图上指定位置与朝向
               </button>
-              <label class="setting-row" for="start-yaw">
-                <span>朝向</span>
-                <span class="yaw-field">
-                  <input
-                    id="start-yaw"
-                    type="number"
-                    min="-180"
-                    max="180"
-                    step="15"
-                    value="0"
-                  /><span class="yaw-unit">°</span>
-                </span>
-              </label>
               <p class="pose-hint" id="start-pose-picked">
-                还没有指定位置，点上方按钮后在地图上点一下。
+                点上方按钮，在 3D 视图里按下定位置，拖动定朝向，松手完成。
               </p>
             </div>
 
@@ -476,7 +463,7 @@
           </div>
           <div class="scale"><span>2 m</span><i></i></div>
           <div class="pick-notice" id="pick-notice" hidden>
-            <span>轻点地图，选择目的地</span
+            <span id="pick-notice-text">轻点地图，选择目的地</span
             ><button id="cancel-pick">取消</button>
           </div>
           <div class="stop-overlay" id="stop-overlay" hidden>
@@ -707,6 +694,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=15"></script>
+    <script type="module" src="app.js?v=16"></script>
   </body>
 </html>

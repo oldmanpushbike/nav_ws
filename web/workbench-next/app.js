@@ -614,13 +614,26 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
     // 目标不同：指定初始位置 vs 选导航目的地
     if (state.pickTarget === "start-pose") {
+      // 拖动中持续更新预览；松手才定稿
+      if (point.dragging) {
+        pickedStartPose = {
+          x: point.x, y: point.y, z: 0,
+          yawRad: point.yaw ?? pickedStartPose?.yawRad ?? 0,
+        };
+        updatePickedStartPose();
+        drawStartPoseMarker();
+        return;
+      }
+
+      // 松手完成
       state.pickTarget = "";
-      const yawDeg = Number($("#start-yaw").value || 0);
-      pickedStartPose = { x: point.x, y: point.y, z: 0, yawDeg };
+      setPicking(false);
+      const yawRad = point.yaw ?? pickedStartPose?.yawRad ?? 0;
+      pickedStartPose = { x: point.x, y: point.y, z: 0, yawRad };
       updatePickedStartPose();
       drawStartPoseMarker();
-      toast(`已指定位置 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})，` +
-            `朝向 ${yawDeg}°`);
+      toast(`位置 (${point.x.toFixed(2)}, ${point.y.toFixed(2)})，` +
+            `朝向 ${(yawRad * 180 / Math.PI).toFixed(0)}°`);
       return;
     }
 
@@ -695,12 +708,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         if (!pickedStartPose) {
           throw new Error("请先在地图上指定起始位置");
         }
-        // yaw 必须一起传：ICP 只靠位置无法确定朝向
+        // yaw 来自鼠标拖动方向，和位置一起构成完整初值
         manualPose = {
           x: pickedStartPose.x,
           y: pickedStartPose.y,
           z: 0,
-          yaw: Number($("#start-yaw").value || 0) * Math.PI / 180,
+          yaw: Number(pickedStartPose.yawRad || 0),
         };
       }
 
@@ -1067,6 +1080,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     toast("已返回检查，未重新使能运动。");
   };
   $("#pick-goal").onclick = () => {
+    const notice = $("#pick-notice-text");
+    if (notice) notice.textContent = "轻点地图，选择目的地";
     if (state.stopped || state.busy) return toast("请先完成当前操作。");
     if (state.running) return toast("请先停止导航。");
     state.pathReady = false;
@@ -1375,10 +1390,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       label.className = "pose-hint";
       return;
     }
-    const yaw = Number($("#start-yaw").value || 0);
+    const yawDeg = (pickedStartPose.yawRad || 0) * 180 / Math.PI;
     label.textContent =
       `已指定：x ${pickedStartPose.x.toFixed(2)}  y ${pickedStartPose.y.toFixed(2)}  ` +
-      `朝向 ${yaw}°`;
+      `朝向 ${yawDeg.toFixed(0)}°`;
     label.className = "pose-hint";
   }
 
@@ -1389,21 +1404,19 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       view3d.clearStartPoseMarker();
       return;
     }
-    const yawRad = Number($("#start-yaw").value || 0) * Math.PI / 180;
     view3d.setStartPoseMarker(
-      pickedStartPose.x, pickedStartPose.y, 0, yawRad);
+      pickedStartPose.x, pickedStartPose.y, 0,
+      Number(pickedStartPose.yawRad || 0));
   }
-
-  const startYawInput = $("#start-yaw");
-  if (startYawInput) startYawInput.oninput = drawStartPoseMarker;
 
   $("#pick-start-pose").onclick = () => {
     if (!state.projectName) return toast("请先加载地图");
     if (view3d) {
-      setPicking(true);
       state.pickTarget = "start-pose";
-      if ($("#pick-notice")) {
-        $("#pick-notice").textContent = "点地图上的地面，指定机器人起始位置";
+      setPicking(true);
+      const notice = $("#pick-notice-text");
+      if (notice) {
+        notice.textContent = "按下定位置，拖动定朝向，松手完成";
       }
     }
   };
