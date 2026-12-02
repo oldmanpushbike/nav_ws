@@ -10,7 +10,8 @@ const check = (name, ok, detail = "") => {
 const html = await (await fetch(BASE + "/")).text();
 check("页面", html.includes("Go2-W"));
 for (const id of ["map3d", "map-empty", "project-list", "live-bar",
-                  "service-status", "keep-map", "ground-candidate"]) {
+                  "service-bar", "svc-loc", "svc-rosbridge",
+                  "keep-map", "ground-candidate"]) {
   check(`#${id}`, html.includes(`id="${id}"`));
 }
 for (const m of ["app.js", "api.js", "map3d.js", "rosbridge.js", "geometry.js"]) {

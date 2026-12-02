@@ -541,6 +541,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   // ── 规划层 ────────────────────────────────────────────
   const LAYER_IDS = ["traversable", "preblocked", "risk", "occupied"];
   let layersCache = null;
+  let layersResolution = 0.3;
 
   /** 读取项目规划层。打包后才存在，失败不报错，只是没有可叠加的层。 */
   async function loadLayers() {
@@ -549,6 +550,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       const project = await currentProject();
       const data = await api.layers(project);
       layersCache = data.layers || {};
+      layersResolution = Number((data.metadata || {}).resolution) || 0.3;
       applyLayers();
     } catch (error) {
       layersCache = null;
@@ -560,11 +562,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 按当前开关状态把图层加进场景。 */
   function applyLayers() {
     if (!view3d || !layersCache) return;
+    // 分辨率来自 bundle.json，决定体素方块的实际尺寸
+    const resolution = Number(layersResolution) || 0.3;
     LAYER_IDS.forEach((name) => {
       const toggle = $("#layer-" + name);
       const wanted = toggle && toggle.checked;
       const layer = layersCache[name];
-      view3d.setLayerPoints(name, wanted && layer ? layer.points : null);
+      view3d.setLayerPoints(name, wanted && layer ? layer.points : null, resolution);
     });
     view3d.setGroupVisible("grid", LAYER_IDS.some((n) => {
       const toggle = $("#layer-" + n);
@@ -1504,7 +1508,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       }
       renderLiveBar(snapshot);
       renderServiceStatus(snapshot);
-      renderTelemetry(snapshot);
 
       const readiness = snapshot.readiness || {};
       if (!readiness.ready && state.pathReady) {
@@ -1600,82 +1603,34 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   // ── 服务监测与遥测 ────────────────────────────────────
   function renderServiceStatus(snapshot) {
-    const host = $("#service-status");
-    if (!host) return;
-    const chips = [];
-
-    // 定位
-    const loc = snapshot.localization || {};
-    const accepted = Boolean(loc.accepted);
-    chips.push({
-      text: accepted
-        ? `定位已接受 ${Number(loc.fitness || 0).toFixed(2)}`
+    const locChip = $("#svc-loc");
+    if (locChip) {
+      const loc = snapshot.localization || {};
+      const accepted = Boolean(loc.accepted);
+      const fitness = Number(loc.fitness || 0);
+      locChip.textContent = accepted
+        ? `定位 ${fitness.toFixed(2)}`
         : loc.fitness
-          ? `定位未通过 ${Number(loc.fitness).toFixed(2)}`
-          : "定位未启动",
-      up: accepted,
-    });
-
-    // 端口
-    Object.entries(snapshot.services || {}).forEach(([name, state]) => {
-      const listening = String(state).startsWith("listening");
-      chips.push({ text: `${name}${listening ? " ✓" : " ✗"}`, up: listening });
-    });
-
-    // 进程
-    Object.entries(snapshot.processes || {}).forEach(([name, info]) => {
-      const running = info.returncode === null;
-      chips.push({
-        text: `${name}${running ? ` pid ${info.pid}` : " 已退出"}`,
-        up: running,
-      });
-    });
-
-    // 点云频率
-    const cloud = snapshot.cloud || {};
-    if (cloud.count) {
-      chips.push({
-        text: `点云 ${cloud.count} 点 · ${cloud.hz || 0} Hz`,
-        up: Boolean(cloud.fresh),
-      });
+          ? `定位 ✗ ${fitness.toFixed(2)}`
+          : "定位未启动";
+      locChip.className = "svc-chip " + (accepted ? "up" : loc.fitness ? "down" : "");
     }
 
-    host.innerHTML = "";
-    if (!chips.length) {
-      const empty = document.createElement("p");
-      empty.className = "empty-hint";
-      empty.textContent = "没有可显示的服务";
-      host.appendChild(empty);
-      return;
-    }
-    chips.forEach((chip) => {
-      const span = document.createElement("span");
-      span.className = "status-chip" + (chip.up ? " up" : " down");
-      span.textContent = chip.text;
-      host.appendChild(span);
+    const services = snapshot.services || {};
+    const map = {
+      navweb: "nav_web",
+      workbench: "workbench",
+      rosbridge: "rosbridge",
+      kpanel: "kpanel",
+    };
+    Object.entries(map).forEach(([chipId, name]) => {
+      const chip = $("#svc-" + chipId);
+      if (!chip) return;
+      const state = String(services[name] || "");
+      const listening = state.startsWith("listening");
+      chip.textContent = `${name} ${listening ? "✓" : "✗"}`;
+      chip.className = "svc-chip " + (listening ? "up" : "down");
     });
-  }
-
-  function renderTelemetry(snapshot) {
-    const box = $("#telemetry-box");
-    if (!box) return;
-    const pose = snapshot.odometry || {};
-    const cloud = snapshot.cloud || {};
-    const traj = snapshot.trajectory || [];
-    const lines = [];
-    if (pose.x !== undefined) {
-      lines.push(`位置  x ${Number(pose.x).toFixed(2)}  y ${Number(pose.y).toFixed(2)}  ` +
-                 `z ${Number(pose.z).toFixed(2)}`);
-      lines.push(`朝向  ${(Number(pose.yaw) * 180 / Math.PI).toFixed(1)}°`);
-      lines.push(`里程计  ${pose.fresh ? "更新正常" : "已中断"}` +
-                 (pose.age != null ? `（${pose.age}s 前）` : ""));
-    } else {
-      lines.push("等待 /Odometry");
-    }
-    lines.push(`点云  ${cloud.count || 0} 点 · ${cloud.hz || 0} Hz` +
-               (cloud.fresh ? "" : "（未更新）"));
-    lines.push(`轨迹  ${traj.length} 个点`);
-    box.textContent = lines.join("\n");
   }
 
   function renderLogs(snapshot) {
@@ -1823,7 +1778,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     try {
       const snapshot = await api.status();
       renderServiceStatus(snapshot);
-      renderTelemetry(snapshot);
       renderLogs(snapshot);
     } catch (error) {
       console.info("[workbench] 详情读取失败", error);
@@ -1839,7 +1793,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     try {
       const snapshot = await api.status();
       renderServiceStatus(snapshot);
-      renderTelemetry(snapshot);
       renderLogs(snapshot);
     } catch (error) {
       console.info("[workbench] 日志读取失败", error);

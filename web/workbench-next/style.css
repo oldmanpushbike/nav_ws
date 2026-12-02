@@ -2152,3 +2152,38 @@ body.map-fullscreen .map-fullscreen-hud {
   color: var(--text);
 }
 .yaw-unit { color: var(--secondary); font-size: 13px; }
+
+/* 服务状态条：常驻在状态栏下方 */
+.service-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  margin-top: 6px;
+  border-radius: 10px;
+  background: #fafbfc;
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.service-bar::-webkit-scrollbar { display: none; }
+
+.svc-chip {
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: #eef1f4;
+  color: var(--secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.svc-chip.up {
+  background: #eefaf2;
+  color: #1c7a45;
+}
+.svc-chip.down {
+  background: #fdf0ee;
+  color: #b3261e;
+}
+.telemetry-box { display: none; }

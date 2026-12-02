@@ -460,8 +460,15 @@ export class MapView3D {
   }
 
   /** 栅格层（可通行/禁行/风险），来自 HTTP /api/layers。 */
-  setLayerPoints(name, points) {
-    const existing = this.groups.grid.getObjectByName("layer-" + name);
+  /**
+   * 显示栅格层。用**体素方块**而不是点 —— 这些是 OctoMap 的占据体素
+   * 与规划层的通行判定结果，画成方块才能看出格子边界和实际尺寸。
+   *
+   * 体素数量可能上千，用 InstancedMesh 一次绘制，避免每格一个对象。
+   */
+  setLayerPoints(name, points, resolution = 0.3) {
+    const key = "layer-" + name;
+    const existing = this.groups.grid.getObjectByName(key);
     if (existing) {
       this.groups.grid.remove(existing);
       existing.geometry.dispose();
@@ -469,33 +476,35 @@ export class MapView3D {
     }
     if (!points || !points.length) return;
 
-    const positions = new Float32Array(points.length * 3);
-    points.forEach((p, i) => {
-      positions[i * 3] = p[0];
-      positions[i * 3 + 1] = p[1];
-      positions[i * 3 + 2] = p[2] + 0.02;
-    });
-    const colors = {
-      traversable: { size: 0.09, color: 0x34c759, opacity: 0.5 },
-      preblocked: { size: 0.1, color: 0xff3b30, opacity: 0.75 },
-      risk: { size: 0.09, color: 0xffcc00, opacity: 0.6 },
-      occupied: { size: 0.09, color: 0xff9500, opacity: 0.7 },
-    }[name] || { size: 0.08, color: 0x888888, opacity: 0.6 };
+    const style = {
+      traversable: { color: 0x34c759, opacity: 0.45 },
+      preblocked: { color: 0xff3b30, opacity: 0.85 },
+      risk: { color: 0xffcc00, opacity: 0.6 },
+      occupied: { color: 0xff9500, opacity: 0.75 },
+    }[name] || { color: 0x888888, opacity: 0.6 };
 
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const material = new THREE.PointsMaterial({
-      size: colors.size,
-      color: colors.color,
-      transparent: true,
-      opacity: colors.opacity,
-      sizeAttenuation: true,
+    // 体素方块，略小于分辨率，格子之间留缝隙看得更清
+    const size = Math.max(0.04, resolution * 0.92);
+    const geometry = new THREE.BoxGeometry(size, size, size);
+    const material = new THREE.MeshLambertMaterial({
+      color: style.color,
+      transparent: style.opacity < 1,
+      opacity: style.opacity,
     });
-    const pointsObj = new THREE.Points(geometry, material);
-    pointsObj.name = "layer-" + name;
-    this.groups.grid.add(pointsObj);
+
+    const mesh = new THREE.InstancedMesh(geometry, material, points.length);
+    const matrix = new THREE.Matrix4();
+    points.forEach((p, i) => {
+      matrix.makeTranslation(p[0], p[1], p[2]);
+      mesh.setMatrixAt(i, matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.name = key;
+    mesh.frustumCulled = false;
+    this.groups.grid.add(mesh);
     this.groups.grid.visible = true;
   }
+
 
   /**
    * 指定初始位姿的标记：蓝色圆点 + 朝向箭头。

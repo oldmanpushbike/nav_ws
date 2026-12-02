@@ -404,7 +404,7 @@
             /></label>
             <label
               ><span class="layer-key"><i class="layer-dot occ"></i>占据</span
-              ><input class="switch" type="checkbox" id="layer-occupied"
+              ><input class="switch" type="checkbox" id="layer-occupied" checked
             /></label>
           </div>
           <aside class="local-view grouped" id="local-view" hidden>
@@ -495,8 +495,17 @@
             <span class="lb-k">位姿</span>
             <span class="lb-v mono">—</span>
           </div>
-          <button class="lb-expand" id="lb-expand" aria-label="展开详情"
-                  title="展开详情">⋯</button>
+          <button class="lb-expand" id="lb-expand" aria-label="展开日志"
+                  title="展开日志">⋯</button>
+        </div>
+
+        <!-- 服务状态：常驻显示，不用进设置里找 -->
+        <div class="service-bar" id="service-bar">
+          <span class="svc-chip" id="svc-loc">定位 —</span>
+          <span class="svc-chip" id="svc-navweb">nav_web —</span>
+          <span class="svc-chip" id="svc-workbench">workbench —</span>
+          <span class="svc-chip" id="svc-rosbridge">rosbridge —</span>
+          <span class="svc-chip" id="svc-kpanel">kpanel —</span>
         </div>
       </section>
     </main>
@@ -517,19 +526,6 @@
       <p class="sheet-note option-note">
         指定起点时使用手动定位方式；切换方式前需结束当前定位。
       </p>
-
-      <!-- 服务监测：进程、端口、定位状态、遥测 -->
-      <div class="settings-group grouped">
-        <div class="popover-subtitle">服务状态</div>
-        <div class="status-grid" id="service-status">
-          <p class="empty-hint">读取中…</p>
-        </div>
-      </div>
-
-      <div class="settings-group grouped">
-        <div class="popover-subtitle">遥测</div>
-        <pre class="telemetry-box" id="telemetry-box">等待里程计</pre>
-      </div>
 
       <details class="settings-group grouped">
         <summary class="popover-subtitle">服务日志</summary>
@@ -553,10 +549,10 @@
         </div>
         <label class="setting-row" for="avoidance"
           ><span>局部避障</span
-          ><input class="switch" id="avoidance" type="checkbox" /></label
+          ><input class="switch" id="avoidance" type="checkbox" checked /></label
         ><label class="setting-row" for="show-local"
           ><span>显示局部视图</span
-          ><input class="switch" id="show-local" type="checkbox"
+          ><input class="switch" id="show-local" type="checkbox" checked
         /></label>
       </div>
       <div class="settings-group grouped">
@@ -698,6 +694,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=21"></script>
+    <script type="module" src="app.js?v=22"></script>
   </body>
 </html>
