@@ -610,7 +610,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 用户在地图上点击：坐标为 map 系米制。 */
   function handleMapPick(point) {
     if (!state.picking) return;
-    setPicking(false);
+    // 拖动过程中不能退出选点模式，否则后续 move/up 全收不到
+    if (!point.dragging) setPicking(false);
 
     // 目标不同：指定初始位置 vs 选导航目的地
     if (state.pickTarget === "start-pose") {

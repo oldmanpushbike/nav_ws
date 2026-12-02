@@ -283,6 +283,7 @@ export class MapView3D {
     this.renderer.domElement.addEventListener("pointerdown", (e) => this._onPointerDown(e));
     this.renderer.domElement.addEventListener("pointermove", (e) => this._onPointerMove(e));
     this.renderer.domElement.addEventListener("pointerup", (e) => this._onPointerUp(e));
+    this.renderer.domElement.addEventListener("pointercancel", (e) => this._onPointerUp(e));
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(host);
@@ -576,19 +577,34 @@ export class MapView3D {
   // ── 交互 ──────────────────────────────────────────────
   setPicking(enabled) {
     this.picking = enabled;
+    // 必须关掉 OrbitControls：否则拖动会被当成旋转视角，
+    // 选点的 pointermove 根本收不到（原工作台也是这么做的）
+    this.controls.enabled = !enabled;
     this.renderer.domElement.style.cursor = enabled ? "crosshair" : "grab";
+    if (!enabled) {
+      this._dragOrigin = null;
+    }
   }
 
-  /** 屏幕坐标 → 地面交点（ROS 系 x/y）。 */
+  /**
+   * 屏幕坐标 → 地面交点（ROS 系 x/y）。
+   *
+   * 用数学平面求交而不是 raycast 一个 mesh：原工作台就是这么做的，
+   * 不依赖对象可见性，也不受物体尺寸限制。
+   * 平面在世界坐标里是 z=0（root 旋转后，世界 z 就是 ROS 的 z）。
+   */
   _groundPointAt(event) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hits = this.raycaster.intersectObject(this.groundPlane);
-    if (!hits.length) return null;
-    // root 旋转过，用世界坐标反算回 ROS 的 (x, y, z)
-    const world = hits[0].point.clone();
+
+    // 世界坐标下的水平面（ROS 的 z=0 平面经 root 旋转后法向为世界 +Z）
+    const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+    const world = new THREE.Vector3();
+    if (!this.raycaster.ray.intersectPlane(plane, world)) return null;
+
+    // 转回 ROS 坐标
     this.root.worldToLocal(world);
     return { x: world.x, y: world.y, z: 0 };
   }
@@ -619,8 +635,8 @@ export class MapView3D {
 
     const dx = current.x - this._dragOrigin.x;
     const dy = current.y - this._dragOrigin.y;
-    // 拖得太短不更新朝向，避免手抖
-    if (Math.hypot(dx, dy) < 0.2) return;
+    // 原工作台是 0.05，太小会抖动，这里取 0.08 折中
+    if (Math.hypot(dx, dy) < 0.08) return;
 
     const yawRad = Math.atan2(dy, dx);
     this._lastDraggedYaw = yawRad;
@@ -636,14 +652,16 @@ export class MapView3D {
   _onPointerUp(event) {
     if (!this._dragOrigin) return;
     const origin = this._dragOrigin;
+    const yaw = this._lastDraggedYaw ?? 0;
     this._dragOrigin = null;
+    this._lastDraggedYaw = null;
     try {
       this.renderer.domElement.releasePointerCapture(event.pointerId);
     } catch {
       /* 没捕获成功时忽略 */
     }
-    // 松手即完成，朝向已由拖动过程上报
-    this.onPick({ ...origin, yaw: this._lastDraggedYaw ?? null, dragging: false });
+    // 松手即完成，位置与朝向一起交出去
+    this.onPick({ ...origin, yaw, dragging: false });
   }
 
   // ── 内部 ──────────────────────────────────────────────
