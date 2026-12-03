@@ -628,6 +628,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       }
       // 保存后进入预处理，接着把点云变成可导航的地图
       state.stage = 3;
+      // 清掉本轮建图的实时痕迹：点云、轨迹、视角都回归干净状态
+      clearMappingTraces();
       toast(`已保存为「${name.trim()}」`);
       setStatus("点云已保存，下一步：预处理");
     } catch (error) {
@@ -1785,6 +1787,20 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       locChip.className = "svc-chip " + (accepted ? "up" : loc.fitness ? "down" : "");
     }
 
+    // 进程与端口分开看：雷达/LIO 由后端进程表反映，其余看端口
+    const processes = snapshot.processes || {};
+    for (const [chipId, name, label] of [
+      ["livox", "livox", "雷达"],
+      ["lio", "fastlio", "LIO"],
+    ]) {
+      const chip = $("#svc-" + chipId);
+      if (!chip) continue;
+      const info = processes[name];
+      const running = Boolean(info && info.returncode === null);
+      chip.textContent = `${label} ${running ? "✓" : "✗"}`;
+      chip.className = "svc-chip " + (running ? "up" : "down");
+    }
+
     const services = snapshot.services || {};
     const map = {
       navweb: "nav_web",
@@ -2318,14 +2334,32 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (!window.confirm("放弃会删除本次录制的地图，确认？")) return;
     try {
       await api.action("discard", { project: state.projectName });
-      $("#pending-actions").hidden = true;
       state.stage = 0;
+      state.projectName = "";
+      $("#mapping-name").textContent = "本次建图";
+      clearMappingTraces();
       updateMapping();
-      toast("已放弃");
+      toast("已放弃，录制的点云已删除");
     } catch (error) {
       toast(error.message);
     }
   };
+
+  /**
+   * 清除上一轮建图的所有痕迹。
+   *
+   * 保存或丢弃后，实时点云、轨迹、机器人标记都该消失，3D 视图回到
+   * 空状态 —— 否则用户会以为还在建图，或者把上一轮的残影当成新数据。
+   */
+  function clearMappingTraces() {
+    resetScanAccumulation();
+    if (!view3d) return;
+    view3d.setTrajectory([]);
+    view3d.setRobotPose(0, 0, 0, 0);
+    view3d.clearStartPoseMarker();
+    view3d.resetView();
+    setMapEmpty(state.scene !== "map");
+  }
   $("#mapping-action").onclick = async () => {
     if (state.stopped || state.busy) return;
     if (state.stage === 0) {

@@ -170,7 +170,7 @@ class SensorStackTests(unittest.TestCase):
         runtime = DyingRuntime()
         result = self._stack(runtime).start(warmup=0.2)
         self.assertFalse(result.ok)
-        self.assertIn("立即退出", result.message)
+        self.assertIn("启动失败", result.message)
 
     def test_returns_without_waiting_for_ros(self):
         """启动改为异步：拉起进程就返回，不等 ROS 就绪。

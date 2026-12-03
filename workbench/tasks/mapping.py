@@ -61,13 +61,24 @@ class SensorStack:
             self.stop()
             return TaskResult.failure(f"启动传感器失败: {exc}")
 
-        # 用较短的时间确认进程没立刻退出（缺依赖、设备占用会马上失败）。
-        # 只看 fastlio：livox 是 launch 包装，退出得晚一些。
-        time.sleep(0.8)
-        if not runtime.running("fastlio"):
+        # 确认进程起来了，但不要等太久（前端不该被阻塞）。
+        #
+        # `ros2 run` 先起包装进程，真正的节点要等一会儿才出现在进程表里。
+        # 原来固定 sleep 0.8 秒后查一次，经常还没起来就误判成「立即退出」，
+        # 于是把刚要启动的 LIO 自己杀掉 —— 表现为「点了开始建图，进程数 0」。
+        # 改成在 3 秒内轮询，起来就返回。
+        deadline = time.monotonic() + 3.0
+        started = False
+        while time.monotonic() < deadline:
+            if runtime.running("fastlio"):
+                started = True
+                break
+            time.sleep(0.2)
+
+        if not started:
             self.stop()
             return TaskResult.failure(
-                "LIO 启动后立即退出，请检查雷达连接与 FAST-LIO 日志")
+                "LIO 启动失败，请检查雷达连接与 logs/workbench/fastlio.log")
 
         return TaskResult.success("传感器已启动，等待点云…")
 
