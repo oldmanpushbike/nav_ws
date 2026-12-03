@@ -224,7 +224,8 @@ export class MapView3D {
     this.scanPointCount = 0;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xeef1f4);
+    // 深色底：亮色点云浮在暗背景上，层次和细节比浅底更清楚
+    this.scene.background = new THREE.Color(0x12161c);
 
     // ROS 用 Z 向上，Three.js 默认 Y 向上。
     //
@@ -250,8 +251,8 @@ export class MapView3D {
     this.controls.minDistance = 1;
     this.controls.maxDistance = 200;
 
-    this.scene.add(new THREE.AmbientLight(0xffffff, 1.7));
-    const key = new THREE.DirectionalLight(0xffffff, 1.0);
+    this.scene.add(new THREE.AmbientLight(0xffffff, 2.0));
+    const key = new THREE.DirectionalLight(0xffffff, 1.2);
     key.position.set(8, -6, 14);
     this.scene.add(key);
 
@@ -336,7 +337,8 @@ export class MapView3D {
     const divisions = 60;
     // GridHelper 默认躺在 XZ 平面（Y 向上）。ROS 的地面是 XY 平面，
     // 所以绕 X 转 90° 让它躺到 XY 上，高度放在 z 略低于 0。
-    const grid = new THREE.GridHelper(size, divisions, 0xc9d3dc, 0xe3e9ee);
+    // 深色底下的网格：主线略亮、次线更暗
+    const grid = new THREE.GridHelper(size, divisions, 0x526079, 0x26344a);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.01;
     this.groups.grid.add(grid);
@@ -367,11 +369,11 @@ export class MapView3D {
     );
     dot.position.z = 0.02;
 
-    // 白色描边，浅色底上也能看清
+    // 描边：深色底上用青绿，和点云的热力色调区分开
     const outline = new THREE.Mesh(
-      new THREE.RingGeometry(radius, radius * 1.25, 24),
+      new THREE.RingGeometry(radius, radius * 1.3, 24),
       new THREE.MeshBasicMaterial({
-        color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.9,
+        color: 0x00e5c0, side: THREE.DoubleSide, transparent: true, opacity: 0.95,
       }),
     );
     outline.position.z = 0.015;
