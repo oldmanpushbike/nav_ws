@@ -217,16 +217,19 @@ export class MapView3D {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0xeef1f4);
 
-    // ROS 用 Z 向上，Three.js 默认 Y 向上。把数据挂在旋转过的根节点上，
-    // 所有点云/路径保持原始 ROS 坐标不变，只在这里转换一次。
-    // 旋转 -90° 绕 X：(x, y, z) → (x, z, -y)
-    this.root = new THREE.Group();
-    this.root.rotation.x = -Math.PI / 2;
+    // ROS 用 Z 向上，Three.js 默认 Y 向上。
+    //
+    // 不能旋转 root：之前 root 绕 X 转了 -90°，相机又设 up=(0,0,1)，
+    // 两者叠加等于转了两次，地图就立起来了。
+    //
+    // 正确做法是**数据保持 ROS 原始坐标**，只把相机的 up 设成 Z 轴，
+    // 让视角以 Z 为上即可。所有点云、路径、机器人都用原始坐标，简单直白。
+    this.root = new THREE.Group();   // 保留这层容器，方便统一增删
     this.scene.add(this.root);
 
     this.camera = new THREE.PerspectiveCamera(55, 1, 0.1, 2000);
-    this.camera.up.set(0, 0, 1);              // 相机以 Z 为上
-    this.camera.position.set(10, -14, 12);    // 斜俯视
+    this.camera.up.set(0, 0, 1);              // 以 ROS 的 Z 轴为上
+    this.camera.position.set(12, -12, 10);    // 斜俯视
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -280,7 +283,8 @@ export class MapView3D {
   _buildGrid() {
     const size = 60;
     const divisions = 60;
-    // 旋转后的 root 里，水平面就是 XY 平面，GridHelper 默认躺在 XY 上
+    // GridHelper 默认躺在 XZ 平面（Y 向上）。ROS 的地面是 XY 平面，
+    // 所以绕 X 转 90° 让它躺到 XY 上，高度放在 z 略低于 0。
     const grid = new THREE.GridHelper(size, divisions, 0xc9d3dc, 0xe3e9ee);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.01;
@@ -690,14 +694,11 @@ export class MapView3D {
     this.pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
 
-    // 把射线转到 root 的局部空间，那里地面就是干净的 z=0
-    const localRay = this.raycaster.ray
-      .clone()
-      .applyMatrix4(this.root.matrixWorld.clone().invert());
-
+    // root 不再旋转，射线直接在场景空间求交即可。
+    // ROS 的地面就是 z=0 平面，法向 (0,0,1)。
     const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
     const hit = new THREE.Vector3();
-    if (!localRay.intersectPlane(plane, hit)) return null;
+    if (!this.raycaster.ray.intersectPlane(plane, hit)) return null;
     return { x: hit.x, y: hit.y, z: 0 };
   }
 
