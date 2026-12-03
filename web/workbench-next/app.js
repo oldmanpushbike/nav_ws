@@ -335,14 +335,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function handleRosEvent(kind, payload) {
     if (kind === "connected") {
       setStatus("已连接 rosbridge");
+      updateWsIndicator(true);
       return;
     }
     if (kind === "disconnected") {
       setStatus("rosbridge 已断开，正在重连…");
+      updateWsIndicator(false);
       return;
     }
     if (kind === "error") {
-      setStatus("rosbridge：" + (payload.message || "连接失败"));
+      setStatus("rosbridge 连接失败，正在重试：" + (payload.url || ""));
+      updateWsIndicator(false);
       return;
     }
     if (kind === "cloud" && payload.parsed && view3d) {
@@ -434,6 +437,15 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const z = m[14];
     const yaw = Math.atan2(m[1], m[0]);
     showRobot(x, y, z, yaw);
+  }
+
+  /** 状态栏上的 rosbridge 连接指示灯。 */
+  function updateWsIndicator(connected) {
+    const chip = $("#svc-rosbridge");
+    if (!chip) return;
+    chip.classList.toggle("up", connected);
+    chip.classList.toggle("down", !connected);
+    chip.textContent = `rosbridge ${connected ? "✓" : "✗"}`;
   }
 
   function quatToYaw(q) {
@@ -2229,6 +2241,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     switch (action) {
       case "start":
         state.stage = 1;
+        // rosbridge 是刚被拉起来的，前端可能还在退避等待，立即重连
+        if (rosbridge) rosbridge.reconnectNow();
         // 新一轮建图：清掉上一轮的累积点，避免新旧混在一起
         resetScanAccumulation();
         setView("live");

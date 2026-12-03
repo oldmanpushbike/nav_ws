@@ -73,6 +73,23 @@ export class RosBridge {
     this._retryDelay = Math.min(this._retryDelay * 1.5, 10000);
   }
 
+  /**
+   * 立即重连一次（不等退避计时器）。
+   *
+   * 典型场景：页面先加载，rosbridge 是后来点「开始建图」才被拉起的。
+   * 那时前端的重连间隔可能已经退到 10 秒，用户要干等。
+   * 建图/定位启动成功后调一下，能立刻连上。
+   */
+  reconnectNow() {
+    if (this.connected) return;
+    if (this._retryTimer) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = null;
+    }
+    this._retryDelay = 1000;
+    this.connect();
+  }
+
   disconnect() {
     if (this._retryTimer) {
       clearTimeout(this._retryTimer);
