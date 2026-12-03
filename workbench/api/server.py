@@ -106,6 +106,8 @@ class WorkbenchServer:
             # 供前端 3D 视图读取静态地图，避免 385k 点走 rosbridge
             project_name = (query.get("project") or [""])[0]
             return self._serve_map_pcd(project_name)
+        if path in ("/api/cloud", "/api/cloud/"):
+            return self.api.cloud()
         if path in ("/api/preview", "/api/preview/"):
             return self.api.preview((query.get("file") or [""])[0])
         if path in ("/api/pcd", "/api/pcd/"):

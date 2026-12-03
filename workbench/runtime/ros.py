@@ -36,6 +36,9 @@ except ImportError:                           # pragma: no cover - 只在无 ROS
 #: 超过这个秒数没收到数据就认为话题已停止。
 DEFAULT_STALE_AFTER = 3.0
 
+#: 每帧最多保留多少点供 HTTP 预览。前端按 2Hz 拉取，多了浪费带宽。
+MAX_CLOUD_POINTS = 20000
+
 
 @dataclass
 class TopicState:
@@ -57,6 +60,44 @@ class TopicState:
               now: float | None = None) -> bool:
         age = self.age(now)
         return age is not None and age <= max_age
+
+
+def _extract_points(msg: Any, limit: int = MAX_CLOUD_POINTS) -> list[list[float]]:
+    """从 PointCloud2 里取出 x/y/z，按步长抽稀到 limit 条。
+
+    走 struct 解包而不是 numpy，避免为了预览引入重依赖；
+    每帧 2 万点以内，耗时在毫秒级。
+    """
+    import struct
+
+    if not msg.data or not msg.fields:
+        return []
+    offsets = {f.name: f.offset for f in msg.fields}
+    if not {"x", "y", "z"} <= offsets.keys():
+        return []
+
+    step_bytes = int(msg.point_step)
+    total = int(msg.width) * int(msg.height)
+    if step_bytes <= 0 or total <= 0:
+        return []
+
+    stride = max(1, total // limit)
+    raw = msg.data
+    ox, oy, oz = offsets["x"], offsets["y"], offsets["z"]
+    out: list[list[float]] = []
+    for index in range(0, total, stride):
+        base = index * step_bytes
+        if base + oz + 4 > len(raw):
+            break
+        try:
+            x = struct.unpack_from("<f", raw, base + ox)[0]
+            y = struct.unpack_from("<f", raw, base + oy)[0]
+            z = struct.unpack_from("<f", raw, base + oz)[0]
+        except struct.error:
+            break
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+            out.append([round(x, 3), round(y, 3), round(z, 3)])
+    return out
 
 
 def _quat_to_yaw(x: float, y: float, z: float, w: float) -> float:
@@ -108,6 +149,8 @@ class CloudSample:
     height: int
     frame_id: str
     stamp: float
+    #: 抽稀后的点列 [[x, y, z], ...]，供 /api/cloud 直接返回
+    points: list[list[float]] = field(default_factory=list)
 
     @property
     def count(self) -> int:
@@ -254,6 +297,7 @@ class RosBridge:
             width=int(msg.width), height=int(msg.height),
             frame_id=msg.header.frame_id,
             stamp=float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9,
+            points=_extract_points(msg),
         )
         with self._lock:
             self.cloud.payload = sample
@@ -317,6 +361,10 @@ class RosBridge:
     def trajectory(self) -> list[list[float]]:
         with self._lock:
             return [list(p) for p in self._trajectory]
+
+    def cloud_sample(self) -> CloudSample | None:
+        with self._lock:
+            return self.cloud.payload
 
     def cloud_hz(self) -> float:
         with self._lock:

@@ -7,7 +7,7 @@
  */
 import { MapView3D } from "./map3d.js";
 import workbenchApi from "./api.js";
-import { RosBridge, defaultRosbridgeUrl } from "./rosbridge.js";
+import { RosBridge } from "./rosbridge.js";
 import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
 (() => {
@@ -308,7 +308,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   // ── 3D 视图 ──────────────────────────────────────────
   let view3d = null;
-  let rosbridge = null;
 
   function initView3D() {
     const host = $("#map3d");
@@ -318,134 +317,103 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     });
   }
 
-  /** 连接 rosbridge，订阅渲染所需的话题。 */
-  function initRosbridge() {
-    rosbridge = new RosBridge({
-      url: defaultRosbridgeUrl(),
-      onEvent: handleRosEvent,
-    });
-    rosbridge.connect();
+  /**
+   * 实时点云改为 HTTP 轮询，不再走 rosbridge WebSocket。
+   *
+   * 原工作台就是这么做的：只依赖 8091，不需要维持长连接。
+   * WebSocket 虽然延迟低，但在浏览器/代理/防火墙环境下容易连不上，
+   * 建图看效果 2Hz 足够，不值得为这点延迟引入一堆连接问题。
+   */
+  let cloudPollTimer = null;
+  let lastCloudStamp = 0;
 
-    rosbridge.subscribe("/cloud_registered", "sensor_msgs/PointCloud2");
-    rosbridge.subscribe("/planned_path", "nav_msgs/Path");
-    rosbridge.subscribe("/Odometry", "nav_msgs/Odometry");
-    rosbridge.subscribe("/map_to_odom", "nav_msgs/Odometry");
+  function startCloudPolling() {
+    if (cloudPollTimer) return;
+    const poll = async () => {
+      cloudPollTimer = setTimeout(poll, 500);
+      if (!api) return;
+      try {
+        const data = await api.request("/api/cloud");
+        if (data.count && data.stamp !== lastCloudStamp && data.points?.length) {
+          lastCloudStamp = data.stamp;
+          handleCloudFrame(data.points, data.frame);
+        }
+      } catch {
+        /* 传感器还没起来时静默跳过，下一轮再试 */
+      }
+    };
+    poll();
   }
 
-  function handleRosEvent(kind, payload) {
-    if (kind === "connected") {
-      setStatus("已连接 rosbridge");
-      updateWsIndicator(true);
-      return;
-    }
-    if (kind === "disconnected") {
-      setStatus("rosbridge 已断开，正在重连…");
-      updateWsIndicator(false);
-      return;
-    }
-    if (kind === "error") {
-      setStatus("rosbridge 连接失败，正在重试：" + (payload.url || ""));
-      updateWsIndicator(false);
-      return;
-    }
-    if (kind === "cloud" && payload.parsed && view3d) {
-      const firstFrame = !state.lastScan;
-      state.lastScan = payload.parsed;
-      renderScan();
-      // 建图时第一帧到了就把视角框过去，否则可能对着空处
-      if (firstFrame && state.scene === "map") view3d.resetView();
-      return;
-    }
-    if (kind !== "message") return;
+  function stopCloudPolling() {
+    if (cloudPollTimer) clearTimeout(cloudPollTimer);
+    cloudPollTimer = null;
+  }
 
-    const { topic, message } = payload;
-    if (topic === "/planned_path") {
-      const points = (message.poses || []).map((p) => [
-        p.pose.position.x,
-        p.pose.position.y,
-        p.pose.position.z,
-      ]);
-      state.route = points;
-      if (view3d) view3d.setPath(points);
-      if (points.length) {
-        state.pathReady = true;
-        state.distance = pathLength(points);
-        renderNav();
-      }
-      return;
-    }
-    if (topic === "/map_to_odom") {
-      const pose = message.pose.pose;
-      state.mapToOdom = poseToMatrix(pose.orientation, pose.position);
-      renderScan();
-      return;
-    }
-    if (topic === "/Odometry") {
-      // Odometry 是 camera_init 系下的机体位姿，乘上 map←camera_init 才是地图位置
-      state.odometry = message.pose.pose;
-      renderRobotOnMap();
-    }
+  /** 一帧点云到了。points 是 [[x,y,z], ...]。 */
+  function handleCloudFrame(points, frame) {
+    if (!view3d) return;
+    const positions = new Float32Array(points.length * 3);
+    points.forEach((p, i) => {
+      positions[i * 3] = p[0];
+      positions[i * 3 + 1] = p[1];
+      positions[i * 3 + 2] = p[2];
+    });
+
+    const firstFrame = !state.lastScan;
+    state.lastScan = { positions, count: points.length };
+    renderScan();
+
+    if (firstFrame && state.scene === "map") view3d.resetView();
+    updateWsIndicator(true);
+  }
+
+  /** 状态栏上的实时数据指示灯。 */
+  function updateWsIndicator(hasData) {
+    const chip = $("#svc-rosbridge");
+    if (!chip) return;
+    chip.classList.toggle("up", hasData);
+    chip.classList.toggle("down", !hasData);
+    chip.textContent = `实时 ${hasData ? "✓" : "✗"}`;
   }
 
   /**
-   * 显示实时扫描。
-   *
-   * 建图阶段没有 T_map_odom，就按 LIO 原始坐标（camera_init）画，
-   * 这样「开始建图」后能立刻看到周围点云，判断雷达是否正常。
-   * 定位后再复合到地图坐标系，与静态地图对齐。
+   * 显示实时扫描：累积显示，照原工作台的做法。
+   * 单帧只有几百点，直接覆盖画看起来像空的；累积起来才能看出走过的区域。
    */
   function renderScan() {
     if (!view3d || !state.lastScan) return;
-    const { positions, count } = state.lastScan;
+    const { positions } = state.lastScan;
 
-    if (state.mapToOdom) {
-      // 已定位：变换到 map 系，与静态地图叠加
-      const mapped = transformPoints(new Float32Array(positions), state.mapToOdom);
-      view3d.setScanCloud({ positions: mapped, count });
-    } else {
-      // 未定位或建图中：直接用原始坐标
-      view3d.setScanCloud({ positions, count });
+    const frame = state.mapToOdom
+      ? transformPoints(new Float32Array(positions), state.mapToOdom)
+      : new Float32Array(positions);
+
+    const acc = state.accumulatedScan;
+    acc.push(frame);
+    let total = 0;
+    for (const chunk of acc) total += chunk.length / 3;
+
+    while (total > state.maxAccumulated && acc.length > 1) {
+      total -= acc[0].length / 3;
+      acc.shift();
     }
 
-
+    const merged = new Float32Array(total * 3);
+    let offset = 0;
+    for (const chunk of acc) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    view3d.setScanCloud({ positions: merged, count: total });
   }
 
   /** 清空累积扫描（换地图、重新建图时调用）。 */
   function resetScanAccumulation() {
     state.accumulatedScan = [];
     state.lastScan = null;
+    lastCloudStamp = 0;
     if (view3d) view3d.setScanCloud(null);
-  }
-
-  /** 机体位姿复合到 map 系后显示。 */
-  function renderRobotOnMap() {
-    if (!state.odometry) return;
-    if (!state.mapToOdom) {
-      // 尚未定位：显示在 camera_init 原点，避免完全不画
-      const p = state.odometry.position;
-      const q = state.odometry.orientation;
-      showRobot(p.x, p.y, p.z, quatToYaw(q));
-      return;
-    }
-    const m = multiplyMatrix(
-      state.mapToOdom,
-      poseToMatrix(state.odometry.orientation, state.odometry.position),
-    );
-    // 取变换后的位置与朝向
-    const x = m[12];
-    const y = m[13];
-    const z = m[14];
-    const yaw = Math.atan2(m[1], m[0]);
-    showRobot(x, y, z, yaw);
-  }
-
-  /** 状态栏上的 rosbridge 连接指示灯。 */
-  function updateWsIndicator(connected) {
-    const chip = $("#svc-rosbridge");
-    if (!chip) return;
-    chip.classList.toggle("up", connected);
-    chip.classList.toggle("down", !connected);
-    chip.textContent = `rosbridge ${connected ? "✓" : "✗"}`;
   }
 
   function quatToYaw(q) {
@@ -2241,8 +2209,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     switch (action) {
       case "start":
         state.stage = 1;
-        // rosbridge 是刚被拉起来的，前端可能还在退避等待，立即重连
-        if (rosbridge) rosbridge.reconnectNow();
         // 新一轮建图：清掉上一轮的累积点，避免新旧混在一起
         resetScanAccumulation();
         setView("live");
@@ -2432,7 +2398,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   // ── 启动 ──────────────────────────────────────────────
   initView3D();
-  initRosbridge();
   syncViewButtons();
   renderNav();
   refreshProjects().then(() => {
@@ -2443,6 +2408,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   // 空状态按当前场景决定：导航场景才提示「还没有加载地图」
   setMapEmpty(state.scene !== "map");
   startPolling();
+  startCloudPolling();
   // 立刻拉一次，避免刷新后头一秒按钮状态是错的
   pollStatus();
   setStatus("正在连接后端与 rosbridge…");

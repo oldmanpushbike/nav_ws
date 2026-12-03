@@ -166,6 +166,30 @@ class Api:
         }
 
     # ── 读 ────────────────────────────────────────────────
+    def cloud(self) -> Response:
+        """实时点云的 HTTP 端点，供前端按 2Hz 轮询。
+
+        与 rosbridge 相比只依赖 8091，不必维持 WebSocket 长连接 ——
+        原工作台就是这么做的，浏览器兼容性和抗干扰都更好。
+        """
+        snapshot = self.context.ros_snapshot()
+        meta = snapshot.get("cloud") or {}
+        if not meta.get("count"):
+            return Response.ok(points=[], frame="", stamp=0.0, count=0)
+
+        # 直接从 RosBridge 取最近一帧的点
+        ros = getattr(self.context, "ros", None)
+        sample = None
+        if ros is not None and hasattr(ros, "cloud_sample"):
+            sample = ros.cloud_sample()
+        points = getattr(sample, "points", None) or []
+        return Response.ok(
+            points=points,
+            frame=getattr(sample, "frame_id", "") if sample else "",
+            stamp=getattr(sample, "stamp", 0.0) if sample else 0.0,
+            count=meta.get("count", 0),
+        )
+
     def status(self) -> Response:
         """一次性返回前端需要的全部状态。
 
