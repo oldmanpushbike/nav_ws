@@ -362,9 +362,18 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
     const firstFrame = !state.lastScan;
     state.lastScan = { positions, count: points.length };
-    renderScan();
 
-    if (firstFrame && state.scene === "map") view3d.resetView();
+    // 跟随模式：以本帧点云的中心为视角中心，等同于「看着机器人周围」
+    if (view3d.follow && points.length) {
+      let sx = 0, sy = 0, sz = 0;
+      for (const p of points) { sx += p[0]; sy += p[1]; sz += p[2]; }
+      const n = points.length;
+      view3d.focusOn(sx / n, sy / n, sz / n);
+    } else if (firstFrame && state.scene === "map") {
+      view3d.resetView();
+    }
+
+    renderScan();
     updateWsIndicator(true);
   }
 
@@ -1205,6 +1214,18 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   $("#zoom-in").onclick = () => view3d && view3d.zoom(1);
   $("#zoom-out").onclick = () => view3d && view3d.zoom(-1);
   $("#reset-view").onclick = () => view3d && view3d.resetView();
+
+  // 跟随开关：默认开启（建图时特别有用），点一下可解除锁定
+  const followButton = $("#toggle-follow");
+  if (followButton) {
+    followButton.onclick = () => {
+      const on = !view3d.follow;
+      view3d.setFollow(on);
+      followButton.setAttribute("aria-pressed", String(on));
+      followButton.classList.toggle("active", on);
+      toast(on ? "已锁定当前位置" : "已解除跟随，可自由查看");
+    };
+  }
 
   // ── 定位卡片 ──────────────────────────────────────────
   // 匹配度与 RMSE 来自后端 localization_status；点位列表来自 /api/poses。
@@ -2212,11 +2233,19 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         // 新一轮建图：清掉上一轮的累积点，避免新旧混在一起
         resetScanAccumulation();
         setView("live");
-        // 重置取景：相机可能还停在上一张地图的位置
-        if (view3d) view3d.resetView();
+        // 建图时锁定当前位置：点云会越走越远，视角不跟随就看不见脚下
+        if (view3d) {
+          view3d.setFollow(true);
+          view3d.focusOn(0, 0, 0);
+        }
         setStatus("建图中，实时视图等待雷达数据…");
         break;
       case "finish":
+        // 停止跟随，切回能看到全貌的视角
+        if (view3d) {
+          view3d.setFollow(false);
+          view3d.resetView();
+        }
         // 后端已把点云归档到项目目录。这里**不直接进入预处理**，
         // 先让用户决定保存还是舍弃 —— 录坏了的图不该顺理成章往下走。
         if (result && result.project) {

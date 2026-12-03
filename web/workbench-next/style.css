@@ -2220,3 +2220,9 @@ body.map-fullscreen .map-fullscreen-hud {
   background: var(--green);
   box-shadow: 0 0 0 2px rgba(52, 164, 108, 0.25);
 }
+
+/* 跟随按钮激活态 */
+.floating-button[aria-pressed="true"] {
+  color: var(--blue);
+  background: #eef4ff;
+}

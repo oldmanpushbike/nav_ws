@@ -366,6 +366,14 @@
               <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
             </button
             ><button
+              id="toggle-follow"
+              aria-label="跟随当前位置"
+              aria-pressed="true"
+              title="跟随当前位置（建图时锁定视角）"
+            >
+              <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
+            </button
+            ><button
               id="toggle-fullscreen"
               aria-label="全屏预览地图"
               aria-pressed="false"
@@ -601,6 +609,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=36"></script>
+    <script type="module" src="app.js?v=37"></script>
   </body>
 </html>

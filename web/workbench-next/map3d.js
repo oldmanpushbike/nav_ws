@@ -149,7 +149,13 @@ function parsePcd(buffer) {
 function heightColor(z, minZ, maxZ) {
   const t = (z - minZ) / Math.max(maxZ - minZ, 1e-6);
   const clamped = Math.min(1, Math.max(0, t));
-  return new THREE.Color().setHSL(0.66 * (1 - clamped), 0.85, 0.6);
+
+  // 色相仍按高度走（低蓝高红），额外让亮度随高度提升：
+  // 原工作台的亮度恒为 0.6，密集区域会糊成一片，远处细节看不出来。
+  // 低处压暗、高处提亮，层次更分明。
+  const lightness = 0.42 + clamped * 0.33;   // 0.42 → 0.75
+  const saturation = 0.9 - clamped * 0.15;   // 高处稍降饱和，避免刺眼
+  return new THREE.Color().setHSL(0.66 * (1 - clamped), saturation, lightness);
 }
 
 /** 由点云生成 THREE.Points。按高度着色，便于分辨地面与墙壁。 */
@@ -207,6 +213,10 @@ export class MapView3D {
     this.picking = false;
 
     // 实时扫描最多显示的点数。手机 GPU 更弱，可以调更小。
+    //: 是否锁定当前位置（建图时由上层开启）
+    this.follow = false;
+    this.followDistance = 14;
+
     this.maxScanPoints = options.maxScanPoints || (
       Math.min(innerWidth, innerHeight) < 700 ? 8000 : 20000
     );
@@ -620,6 +630,25 @@ export class MapView3D {
 
   // ── 视角 ──────────────────────────────────────────────
   /** 把相机框到当前可见内容。ROS 系：Z 是高度。 */
+  /**
+   * 相机跟随模式：建图时锁定当前位置。
+   *
+   * 建图过程中点云越积越大，如果视角固定，走远了就看不到脚下；
+   * 每次都手动重置又很烦。开启跟随后相机始终以当前位置为中心，
+   * 只做小幅斜俯视，看得清周围又不丢失空间感。
+   */
+  setFollow(enabled) {
+    this.follow = Boolean(enabled);
+  }
+
+  /** 立即把视角挪到某个位置（跟随模式下每帧调用）。 */
+  focusOn(x, y, z = 0, distance) {
+    const d = distance ?? this.followDistance ?? 12;
+    this.controls.target.set(x, y, z);
+    this.camera.position.set(x + d * 0.55, y - d * 0.7, z + d * 0.75);
+    this.controls.update();
+  }
+
   resetView() {
     const box = new THREE.Box3();
     // 静态地图、对比点云、实时扫描都纳入取景范围。
@@ -658,10 +687,19 @@ export class MapView3D {
     this.camera.up.set(0, 0, 1);
   }
 
+  /**
+   * 缩放。步长从 1.2 提到 1.45：原来点好几次才有一点变化，很难用。
+   * 同时设上下限，避免缩到看不见或穿模。
+   */
   zoom(delta) {
     const offset = this.camera.position.clone().sub(this.controls.target);
-    const scale = delta > 0 ? 1 / 1.2 : 1.2;
-    offset.multiplyScalar(scale);
+    const distance = offset.length();
+    const scale = delta > 0 ? 1 / 1.45 : 1.45;
+    const next = Math.min(
+      this.maxDistance ?? 200,
+      Math.max(this.minDistance ?? 1.5, distance * scale),
+    );
+    offset.setLength(next);
     this.camera.position.copy(this.controls.target).add(offset);
     this.controls.update();
   }
