@@ -39,10 +39,29 @@ def make_odometry_msg(x=1.0, y=2.0, z=0.3, yaw=0.0):
 
 
 def make_cloud_msg(width=1000, height=1, frame="camera_init", sec=100):
+    """构造一个点数可控的 PointCloud2 桩件。
+
+    带 data 与 fields：_extract_points 会真的去解 xyz，
+    缺了会抛 AttributeError。
+    """
+    import struct as _struct
+
+    fields = [
+        SimpleNamespace(name="x", offset=0),
+        SimpleNamespace(name="y", offset=4),
+        SimpleNamespace(name="z", offset=8),
+    ]
+    total = width * height
+    buffer = bytearray()
+    for i in range(total):
+        buffer += _struct.pack("<fff", float(i), float(i) * 2, 0.5)
     return SimpleNamespace(
         width=width, height=height,
         header=SimpleNamespace(frame_id=frame,
                                stamp=SimpleNamespace(sec=sec, nanosec=0)),
+        fields=fields,
+        point_step=12,
+        data=bytes(buffer),
     )
 
 

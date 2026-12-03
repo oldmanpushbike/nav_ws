@@ -351,6 +351,37 @@ class LayersApiTests(unittest.TestCase):
         self.assertEqual(response.payload["metadata"]["resolution"], 0.3)
 
 
+class CloudApiTests(unittest.TestCase):
+    """/api/cloud：前端 2Hz 轮询实时点云，不依赖 rosbridge。"""
+
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_empty_when_no_sensor(self):
+        response = self.api.cloud()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.payload["points"], [])
+        self.assertEqual(response.payload["count"], 0)
+
+    def test_returns_points_when_present(self):
+        from types import SimpleNamespace
+
+        ros = self.api.context.ros
+        ros._snapshot = {"cloud": {"count": 3}}
+        ros.cloud_sample = lambda: SimpleNamespace(
+            points=[[1.0, 2.0, 0.5], [3.0, 4.0, 0.6], [5.0, 6.0, 0.7]],
+            frame_id="camera_init",
+            stamp=123.0,
+        )
+        response = self.api.cloud()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(len(response.payload["points"]), 3)
+        self.assertEqual(response.payload["frame"], "camera_init")
+
+
 class RenameAndKeepTests(unittest.TestCase):
     """保存时才命名：把临时项目改成用户起的名字。"""
 
