@@ -1,11 +1,21 @@
+# Go2-W 工作台后端（可选，用 systemd 托管）。
+#
+# 默认不建议安装：它会常驻并开机自启，导致手动 `bash scripts/start_workbench_next.sh`
+# 时端口被占。日常用脚本前台跑就够了，改代码重启也方便。
+#
+# 确实需要后台常驻时：
+#   bash scripts/install_workbench_service.sh          # 安装并启动（不开机自启）
+#   bash scripts/install_workbench_service.sh --enable # 连开机自启一起开
+#   bash scripts/uninstall_workbench_service.sh        # 卸载
+
 [Unit]
-Description=Go2-W 工作台后端（新）
+Description=Go2-W 工作台后端
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/pc/go2w_nav_ws
-Environment=NO_ROS=1
+WorkingDirectory=%h/go2w_nav_ws
+Environment=NO_ROS=0
 Environment=PORT=8091
 Environment=HOST=0.0.0.0
 ExecStart=/bin/bash scripts/start_workbench_next.sh

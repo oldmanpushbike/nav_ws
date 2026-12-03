@@ -17,9 +17,12 @@ if ss -ltn 2>/dev/null | grep -q ":${PORT}\b"; then
   ss -ltnp 2>/dev/null | grep ":${PORT}\b" >&2 || true
   if systemctl --user is-active --quiet go2w-workbench 2>/dev/null; then
     echo "" >&2
-    echo "看起来是 systemd 托管的实例在跑。二选一：" >&2
-    echo "  改用服务管理：  systemctl --user restart go2w-workbench" >&2
-    echo "  要手动启动：    bash scripts/stop_workbench_next.sh && bash $0" >&2
+    echo "是 systemd 托管的实例在跑。二选一：" >&2
+    echo "  要手动启动：bash scripts/uninstall_workbench_service.sh" >&2
+    echo "  继续用服务：systemctl --user restart go2w-workbench" >&2
+  else
+    echo "" >&2
+    echo "可能上次手动启动的进程没退。执行：pkill -f workbench.main" >&2
   fi
   exit 1
 fi
