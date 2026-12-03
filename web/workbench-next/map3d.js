@@ -309,14 +309,11 @@ export class MapView3D {
     this.trajectoryLine.visible = false;
     this.groups.trajectory.add(this.trajectoryLine);
 
-    // 轨迹点太少时用一个亮球标出当前位置
-    const marker = new THREE.Mesh(
-      new THREE.SphereGeometry(0.22, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0xffee00 }),
-    );
-    marker.visible = false;
-    this.currentMarker = marker;
-    this.groups.trajectory.add(marker);
+    // 机体位置用三轴坐标表示，和原工作台一致（AxesHelper 0.8 米）
+    const axes = new THREE.AxesHelper(0.8);
+    axes.visible = false;
+    this.currentMarker = axes;
+    this.groups.trajectory.add(axes);
   }
 
   /**
@@ -331,9 +328,7 @@ export class MapView3D {
     }
 
     const last = points[points.length - 1];
-    this.currentMarker.position.set(
-      last[0], last[1], (last[2] || 0) + 0.3,
-    );
+    this.currentMarker.position.set(last[0], last[1], last[2] || 0);
     this.currentMarker.visible = true;
 
     if (points.length < 2) {
@@ -345,7 +340,7 @@ export class MapView3D {
     points.forEach((p, i) => {
       positions[i * 3] = p[0];
       positions[i * 3 + 1] = p[1];
-      positions[i * 3 + 2] = (p[2] || 0) + 0.08;
+      positions[i * 3 + 2] = p[2] || 0;
     });
 
     this.trajectoryLine.geometry.dispose();

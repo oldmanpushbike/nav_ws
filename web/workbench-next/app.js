@@ -84,8 +84,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     lastScan: null,
     //: 累积的扫描点（建图时逐渐拼出整张地图，像原工作台那样）
     accumulatedScan: [],
-    //: 建图轨迹（每次点云中心的位移超过阈值就记一点）
-    mappingTrail: [],
     //: 累积点上限，超过就丢最早的部分
     maxAccumulated: 120000,
     frame: 0,
@@ -365,33 +363,39 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const firstFrame = !state.lastScan;
     state.lastScan = { positions, count: points.length };
 
-    // 本帧点云的中心，近似当前位置
-    let cx = 0, cy = 0, cz = 0;
-    if (points.length) {
-      let sx = 0, sy = 0, sz = 0;
-      for (const p of points) { sx += p[0]; sy += p[1]; sz += p[2]; }
-      const n = points.length;
-      cx = sx / n; cy = sy / n; cz = sz / n;
-    }
+    // 轨迹与当前位置一律用后端的里程计数据，不用点云中心。
+    // 点云中心会被场景形状带偏（雷达扫到墙就偏），看起来就是乱飘。
+    // 原工作台正是用 /Odometry 累积轨迹，位移超过 0.05m 记一点。
 
-    // 轨迹：位移超过 0.2m 才记一点，避免原地抖动画出一坨
-    const trail = state.mappingTrail;
-    const last = trail[trail.length - 1];
-    if (points.length && (!last || Math.hypot(cx - last[0], cy - last[1]) > 0.2)) {
-      trail.push([cx, cy, cz]);
-      if (trail.length > 2000) trail.shift();
-      view3d.setTrajectory(trail);
-    }
-
-    // 跟随模式：以本帧点为视角中心，等同于「看着机器人周围」
-    if (view3d.follow && points.length) {
-      view3d.focusOn(cx, cy, cz);
+    // 跟随模式：以里程计位置为中心
+    if (view3d.follow && state.livePose) {
+      const p = state.livePose;
+      view3d.focusOn(p.x, p.y, p.z);
     } else if (firstFrame && state.scene === "map") {
       view3d.resetView();
     }
 
     renderScan();
     updateWsIndicator(true);
+  }
+
+  /**
+   * 用后端的里程计数据驱动 3D 里的机体位置与轨迹。
+   *
+   * 照原工作台：trajectory 是后端从 /Odometry 累积的米制坐标，
+   * pose 是当前位姿。前端不做任何插值或加工，直接画。
+   */
+  function applyLivePoseAndTrail(snapshot) {
+    if (!view3d) return;
+
+    const odom = snapshot.odometry;
+    if (odom && odom.fresh) {
+      state.livePose = { x: odom.x, y: odom.y, z: odom.z, yaw: odom.yaw };
+      view3d.setRobotPose(odom.x, odom.y, odom.z, odom.yaw);
+    }
+
+    const trail = snapshot.trajectory || [];
+    if (trail.length) view3d.setTrajectory(trail);
   }
 
   /** 状态栏上的实时数据指示灯。 */
@@ -437,7 +441,6 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 清空累积扫描（换地图、重新建图时调用）。 */
   function resetScanAccumulation() {
     state.accumulatedScan = [];
-    state.mappingTrail = [];
     state.lastScan = null;
     lastCloudStamp = 0;
     if (view3d) {
@@ -1636,6 +1639,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         setStatus("定位已失效，请重新定位");
       }
       syncStageFromMode(snapshot);
+      // 实时位姿与轨迹：直接用后端 /Odometry 累积的结果
+      applyLivePoseAndTrail(snapshot);
       renderLiveBar(snapshot);
       // 实时按钮的绿点跟随点云新鲜度，停掉建图后自动变灰
       const liveButton = $('[data-view="live"]');
