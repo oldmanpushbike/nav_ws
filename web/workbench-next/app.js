@@ -82,6 +82,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     // map ← camera_init 变换（来自 /map_to_odom），用于把扫描叠到地图上
     mapToOdom: null,
     lastScan: null,
+    //: 累积的扫描点（建图时逐渐拼出整张地图，像原工作台那样）
+    accumulatedScan: [],
+    //: 累积点上限，超过就丢最早的部分
+    maxAccumulated: 120000,
     frame: 0,
     last: 0,
     view: "cloud",
@@ -398,6 +402,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
 
 
+  }
+
+  /** 清空累积扫描（换地图、重新建图时调用）。 */
+  function resetScanAccumulation() {
+    state.accumulatedScan = [];
+    state.lastScan = null;
+    if (view3d) view3d.setScanCloud(null);
   }
 
   /** 机体位姿复合到 map 系后显示。 */
@@ -1890,6 +1901,19 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       const owner = button.dataset.for || "nav";
       button.hidden = owner !== scene;
     });
+
+    // 图层选择只对静态地图有意义，建图场景（只有实时扫描）用不到
+    const layersButton = $("#layers-button");
+    if (layersButton) layersButton.hidden = scene !== "nav";
+    if (scene !== "nav") {
+      const popover = $("#layers-popover");
+      if (popover) popover.hidden = true;
+      if (layersButton) layersButton.setAttribute("aria-expanded", "false");
+    }
+
+    // 「还没有加载地图」只属于导航场景；建图看的是实时点云
+    if (scene === "map") setMapEmpty(false);
+    else if (!state.projectName) setMapEmpty(true);
     // 建图场景没有「当前视图」的概念，固定实时
     if (scene === "map" && state.view !== "live") {
       state.view = "live";
@@ -2043,6 +2067,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return toast("该地图还没有完成打包");
     }
     clearPreparation();
+    resetScanAccumulation();
     state.projectName = project.name;
     state.mapName = project.name;
     $("#current-map").textContent = project.name;
@@ -2199,7 +2224,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     switch (action) {
       case "start":
         state.stage = 1;
-        // 建图开始后自动切到实时视图，让用户立刻看到点云
+        // 新一轮建图：清掉上一轮的累积点，避免新旧混在一起
+        resetScanAccumulation();
         setView("live");
         setStatus("建图中，实时视图等待雷达数据…");
         break;
