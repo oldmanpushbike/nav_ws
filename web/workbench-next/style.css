@@ -2114,25 +2114,19 @@ body.map-fullscreen .map-fullscreen-hud {
   z-index: 1;
 }
 .map-empty[hidden] { display: none; }
-/* 3D 视图是深色底，空状态提示要用浅色字才看得见 */
-.map-empty { color: #7c8a99; }
 .map-empty .icon {
   width: 40px;
   height: 40px;
-  opacity: 0.5;
+  opacity: 0.35;
   margin-bottom: 4px;
-  color: #5c6b7a;
 }
 .map-empty p {
   margin: 0;
   font-size: 15px;
   font-weight: 500;
-  color: #c7d2dc;
+  color: var(--text);
 }
-.map-empty small { font-size: 12.5px; color: #7c8a99; }
-
-/* 视口容器也用深色，避免加载瞬间闪白 */
-.viewport { background: #12161c; }
+.map-empty small { font-size: 12.5px; }
 
 /* 地图指定初始位置 */
 .loc-manual-pick {

@@ -216,10 +216,6 @@ export class MapView3D {
     this.picking = false;
 
     // 实时扫描最多显示的点数。手机 GPU 更弱，可以调更小。
-    //: 是否锁定当前位置（建图时由上层开启）
-    this.follow = false;
-    this.followDistance = 14;
-
     this.maxScanPoints = options.maxScanPoints || (
       Math.min(innerWidth, innerHeight) < 700 ? 8000 : 20000
     );
@@ -228,8 +224,7 @@ export class MapView3D {
     this.scanPointCount = 0;
 
     this.scene = new THREE.Scene();
-    // 深色底看点云更清楚：亮色点浮在暗背景上，层次和细节都更容易分辨
-    this.scene.background = new THREE.Color(0x12161c);
+    this.scene.background = new THREE.Color(0xeef1f4);
 
     // ROS 用 Z 向上，Three.js 默认 Y 向上。
     //
@@ -255,8 +250,8 @@ export class MapView3D {
     this.controls.minDistance = 1;
     this.controls.maxDistance = 200;
 
-    this.scene.add(new THREE.AmbientLight(0xffffff, 2.0));
-    const key = new THREE.DirectionalLight(0xffffff, 1.2);
+    this.scene.add(new THREE.AmbientLight(0xffffff, 1.7));
+    const key = new THREE.DirectionalLight(0xffffff, 1.0);
     key.position.set(8, -6, 14);
     this.scene.add(key);
 
@@ -309,11 +304,7 @@ export class MapView3D {
     this.trajectoryLine.visible = false;
     this.groups.trajectory.add(this.trajectoryLine);
 
-    // 机体位置用三轴坐标表示，和原工作台一致（AxesHelper 0.8 米）
-    const axes = new THREE.AxesHelper(0.8);
-    axes.visible = false;
-    this.currentMarker = axes;
-    this.groups.trajectory.add(axes);
+    // 当前位置由机器人标记表示，轨迹只画线，不再额外加三轴坐标
   }
 
   /**
@@ -321,17 +312,7 @@ export class MapView3D {
    * 轨迹点少于 2 个时只显示当前位置标记。
    */
   setTrajectory(points) {
-    if (!points || !points.length) {
-      this.trajectoryLine.visible = false;
-      this.currentMarker.visible = false;
-      return;
-    }
-
-    const last = points[points.length - 1];
-    this.currentMarker.position.set(last[0], last[1], last[2] || 0);
-    this.currentMarker.visible = true;
-
-    if (points.length < 2) {
+    if (!points || points.length < 2) {
       this.trajectoryLine.visible = false;
       return;
     }
@@ -355,8 +336,7 @@ export class MapView3D {
     const divisions = 60;
     // GridHelper 默认躺在 XZ 平面（Y 向上）。ROS 的地面是 XY 平面，
     // 所以绕 X 转 90° 让它躺到 XY 上，高度放在 z 略低于 0。
-    // 深色主题下的网格：主线略亮、次线更暗，像原工作台那样
-    const grid = new THREE.GridHelper(size, divisions, 0x526079, 0x26344a);
+    const grid = new THREE.GridHelper(size, divisions, 0xc9d3dc, 0xe3e9ee);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.01;
     this.groups.grid.add(grid);
@@ -371,33 +351,45 @@ export class MapView3D {
     this.root.add(this.groundPlane);   // 就在 ROS 的 XY 平面上，无需额外旋转
   }
 
+  /**
+   * 机器人标记：一个带朝向的小圆点。
+   *
+   * 原来的黑方块 + 蓝色圆环尺寸接近真实车体，在俯视时占很大一块，
+   * 反而挡住点云。这里缩小到 0.18 米半径，只保留「在哪、朝哪」两件事。
+   */
   _buildRobot() {
-    // 长轴沿 X（机头方向），高 0.25 沿 Z
-    const body = new THREE.Mesh(
-      new THREE.BoxGeometry(0.85, 0.6, 0.25),
-      new THREE.MeshLambertMaterial({ color: 0x1d1d1f }),
-    );
-    body.position.z = 0.18;
+    const radius = 0.18;
 
-    const nose = new THREE.Mesh(
-      new THREE.ConeGeometry(0.14, 0.3, 12),
-      new THREE.MeshLambertMaterial({ color: 0x007aff }),
+    // 底盘：浅色小圆
+    const dot = new THREE.Mesh(
+      new THREE.CircleGeometry(radius, 24),
+      new THREE.MeshBasicMaterial({ color: 0x007aff, side: THREE.DoubleSide }),
     );
-    nose.rotation.z = -Math.PI / 2;
-    nose.position.set(0.55, 0, 0.18);
+    dot.position.z = 0.02;
 
-    // 相机朝后，方便看清朝向
-    const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.42, 0.5, 32),
-      new THREE.MeshBasicMaterial({ color: 0x007aff, side: THREE.DoubleSide, transparent: true, opacity: 0.5 }),
+    // 白色描边，浅色底上也能看清
+    const outline = new THREE.Mesh(
+      new THREE.RingGeometry(radius, radius * 1.25, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.9,
+      }),
     );
-    ring.position.z = 0.02;
+    outline.position.z = 0.015;
+
+    // 朝向：一个小三角，指向 +X
+    const arrow = new THREE.Mesh(
+      new THREE.ConeGeometry(radius * 0.45, radius * 0.9, 3),
+      new THREE.MeshBasicMaterial({ color: 0xffffff }),
+    );
+    arrow.rotation.z = -Math.PI / 2;
+    arrow.position.set(radius * 1.15, 0, 0.025);
 
     this.robot = new THREE.Group();
-    this.robot.add(body, nose, ring);
+    this.robot.add(outline, dot, arrow);
     this.robot.visible = false;
     this.groups.robot.add(this.robot);
   }
+
 
   _buildPathLine() {
     const geometry = new THREE.BufferGeometry();
@@ -655,8 +647,8 @@ export class MapView3D {
 
   /** 机器人位姿（map 系）。yaw 为弧度。 */
   setRobotPose(x, y, z, yaw) {
-    // ROS 系：yaw 绕 Z。机器人模型默认机头朝 +X，yaw=0 时方向一致。
-    this.robot.position.set(x, y, Math.max(0, z - 0.35));
+    // ROS 系：yaw 绕 Z。标记默认朝 +X，yaw=0 时方向一致。
+    this.robot.position.set(x, y, Math.max(0, z));
     this.robot.rotation.z = yaw;
     this.robot.visible = true;
   }
@@ -691,25 +683,6 @@ export class MapView3D {
 
   // ── 视角 ──────────────────────────────────────────────
   /** 把相机框到当前可见内容。ROS 系：Z 是高度。 */
-  /**
-   * 相机跟随模式：建图时锁定当前位置。
-   *
-   * 建图过程中点云越积越大，如果视角固定，走远了就看不到脚下；
-   * 每次都手动重置又很烦。开启跟随后相机始终以当前位置为中心，
-   * 只做小幅斜俯视，看得清周围又不丢失空间感。
-   */
-  setFollow(enabled) {
-    this.follow = Boolean(enabled);
-  }
-
-  /** 立即把视角挪到某个位置（跟随模式下每帧调用）。 */
-  focusOn(x, y, z = 0, distance) {
-    const d = distance ?? this.followDistance ?? 12;
-    this.controls.target.set(x, y, z);
-    this.camera.position.set(x + d * 0.55, y - d * 0.7, z + d * 0.75);
-    this.controls.update();
-  }
-
   resetView() {
     const box = new THREE.Box3();
     // 静态地图、对比点云、实时扫描都纳入取景范围。
