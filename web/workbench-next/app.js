@@ -84,6 +84,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     lastScan: null,
     //: 累积的扫描点（建图时逐渐拼出整张地图，像原工作台那样）
     accumulatedScan: [],
+    //: 建图轨迹（每次点云中心的位移超过阈值就记一点）
+    mappingTrail: [],
     //: 累积点上限，超过就丢最早的部分
     maxAccumulated: 120000,
     frame: 0,
@@ -363,12 +365,27 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const firstFrame = !state.lastScan;
     state.lastScan = { positions, count: points.length };
 
-    // 跟随模式：以本帧点云的中心为视角中心，等同于「看着机器人周围」
-    if (view3d.follow && points.length) {
+    // 本帧点云的中心，近似当前位置
+    let cx = 0, cy = 0, cz = 0;
+    if (points.length) {
       let sx = 0, sy = 0, sz = 0;
       for (const p of points) { sx += p[0]; sy += p[1]; sz += p[2]; }
       const n = points.length;
-      view3d.focusOn(sx / n, sy / n, sz / n);
+      cx = sx / n; cy = sy / n; cz = sz / n;
+    }
+
+    // 轨迹：位移超过 0.2m 才记一点，避免原地抖动画出一坨
+    const trail = state.mappingTrail;
+    const last = trail[trail.length - 1];
+    if (points.length && (!last || Math.hypot(cx - last[0], cy - last[1]) > 0.2)) {
+      trail.push([cx, cy, cz]);
+      if (trail.length > 2000) trail.shift();
+      view3d.setTrajectory(trail);
+    }
+
+    // 跟随模式：以本帧点为视角中心，等同于「看着机器人周围」
+    if (view3d.follow && points.length) {
+      view3d.focusOn(cx, cy, cz);
     } else if (firstFrame && state.scene === "map") {
       view3d.resetView();
     }
@@ -420,9 +437,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 清空累积扫描（换地图、重新建图时调用）。 */
   function resetScanAccumulation() {
     state.accumulatedScan = [];
+    state.mappingTrail = [];
     state.lastScan = null;
     lastCloudStamp = 0;
-    if (view3d) view3d.setScanCloud(null);
+    if (view3d) {
+      view3d.setScanCloud(null);
+      view3d.setTrajectory([]);
+    }
   }
 
   function quatToYaw(q) {

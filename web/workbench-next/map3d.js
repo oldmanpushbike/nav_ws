@@ -150,12 +150,15 @@ function heightColor(z, minZ, maxZ) {
   const t = (z - minZ) / Math.max(maxZ - minZ, 1e-6);
   const clamped = Math.min(1, Math.max(0, t));
 
-  // 色相仍按高度走（低蓝高红），额外让亮度随高度提升：
-  // 原工作台的亮度恒为 0.6，密集区域会糊成一片，远处细节看不出来。
-  // 低处压暗、高处提亮，层次更分明。
-  const lightness = 0.42 + clamped * 0.33;   // 0.42 → 0.75
-  const saturation = 0.9 - clamped * 0.15;   // 高处稍降饱和，避免刺眼
-  return new THREE.Color().setHSL(0.66 * (1 - clamped), saturation, lightness);
+  // 深色背景下的热力图配色：蓝 → 青 → 绿 → 黄 → 红。
+  // 高饱和 + 中高亮度，亮色点浮在暗背景上，密集区域也不会糊成一片。
+  //   t=0   地面    蓝紫
+  //   t=0.33        青绿
+  //   t=0.66        黄
+  //   t=1   天花板  红
+  const hue = 0.6 * (1 - clamped);          // 0.60(蓝) → 0.00(红)
+  const lightness = 0.55 + clamped * 0.15;  // 0.55 → 0.70
+  return new THREE.Color().setHSL(hue, 0.95, lightness);
 }
 
 /** 由点云生成 THREE.Points。按高度着色，便于分辨地面与墙壁。 */
@@ -225,7 +228,8 @@ export class MapView3D {
     this.scanPointCount = 0;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xeef1f4);
+    // 深色底看点云更清楚：亮色点浮在暗背景上，层次和细节都更容易分辨
+    this.scene.background = new THREE.Color(0x12161c);
 
     // ROS 用 Z 向上，Three.js 默认 Y 向上。
     //
@@ -251,8 +255,8 @@ export class MapView3D {
     this.controls.minDistance = 1;
     this.controls.maxDistance = 200;
 
-    this.scene.add(new THREE.AmbientLight(0xffffff, 1.7));
-    const key = new THREE.DirectionalLight(0xffffff, 1.0);
+    this.scene.add(new THREE.AmbientLight(0xffffff, 2.0));
+    const key = new THREE.DirectionalLight(0xffffff, 1.2);
     key.position.set(8, -6, 14);
     this.scene.add(key);
 
@@ -264,12 +268,15 @@ export class MapView3D {
       grid: new THREE.Group(),
       path: new THREE.Group(),
       robot: new THREE.Group(),
+      //: 建图/导航走过的轨迹（黄色线）
+      trajectory: new THREE.Group(),
     };
     Object.values(this.groups).forEach((g) => this.root.add(g));
 
     this._buildGroundPicker();
     this._buildRobot();
     this._buildPathLine();
+    this._buildTrajectory();
     this._buildGrid();
 
     this.raycaster = new THREE.Raycaster();
@@ -290,12 +297,71 @@ export class MapView3D {
   }
 
   // ── 场景元素 ──────────────────────────────────────────
+  /** 建图轨迹：一条黄色折线 + 当前位置的方块。 */
+  _buildTrajectory() {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
+    const material = new THREE.LineBasicMaterial({
+      color: 0xffd85c,
+      linewidth: 2,
+    });
+    this.trajectoryLine = new THREE.Line(geometry, material);
+    this.trajectoryLine.visible = false;
+    this.groups.trajectory.add(this.trajectoryLine);
+
+    // 轨迹点太少时用一个亮球标出当前位置
+    const marker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.22, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0xffee00 }),
+    );
+    marker.visible = false;
+    this.currentMarker = marker;
+    this.groups.trajectory.add(marker);
+  }
+
+  /**
+   * 更新建图轨迹。points 是 [[x, y, z], ...]，按 ROS 坐标。
+   * 轨迹点少于 2 个时只显示当前位置标记。
+   */
+  setTrajectory(points) {
+    if (!points || !points.length) {
+      this.trajectoryLine.visible = false;
+      this.currentMarker.visible = false;
+      return;
+    }
+
+    const last = points[points.length - 1];
+    this.currentMarker.position.set(
+      last[0], last[1], (last[2] || 0) + 0.3,
+    );
+    this.currentMarker.visible = true;
+
+    if (points.length < 2) {
+      this.trajectoryLine.visible = false;
+      return;
+    }
+
+    const positions = new Float32Array(points.length * 3);
+    points.forEach((p, i) => {
+      positions[i * 3] = p[0];
+      positions[i * 3 + 1] = p[1];
+      positions[i * 3 + 2] = (p[2] || 0) + 0.08;
+    });
+
+    this.trajectoryLine.geometry.dispose();
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    this.trajectoryLine.geometry = geometry;
+    this.trajectoryLine.visible = true;
+  }
+
   _buildGrid() {
     const size = 60;
     const divisions = 60;
     // GridHelper 默认躺在 XZ 平面（Y 向上）。ROS 的地面是 XY 平面，
     // 所以绕 X 转 90° 让它躺到 XY 上，高度放在 z 略低于 0。
-    const grid = new THREE.GridHelper(size, divisions, 0xc9d3dc, 0xe3e9ee);
+    // 深色主题下的网格：主线略亮、次线更暗，像原工作台那样
+    const grid = new THREE.GridHelper(size, divisions, 0x526079, 0x26344a);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.01;
     this.groups.grid.add(grid);
