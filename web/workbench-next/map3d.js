@@ -648,6 +648,11 @@ export class MapView3D {
   }
 
   /** 机器人位姿（map 系）。yaw 为弧度。 */
+  /** 隐藏机器人标记（结束建图、换地图时用）。 */
+  clearRobotPose() {
+    if (this.robot) this.robot.visible = false;
+  }
+
   setRobotPose(x, y, z, yaw) {
     // ROS 系：yaw 绕 Z。标记默认朝 +X，yaw=0 时方向一致。
     this.robot.position.set(x, y, Math.max(0, z));

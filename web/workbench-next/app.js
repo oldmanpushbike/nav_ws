@@ -398,13 +398,21 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (!view3d) return;
 
     const odom = snapshot.odometry;
+    const active = state.backendMode === "mapping"
+      || state.backendMode === "localizing";
+
     if (odom && odom.fresh) {
       state.livePose = { x: odom.x, y: odom.y, z: odom.z, yaw: odom.yaw };
       view3d.setRobotPose(odom.x, odom.y, odom.z, odom.yaw);
+    } else if (!active) {
+      // 建图/定位都结束了，机器人标记该跟着一起消失
+      state.livePose = null;
+      view3d.clearRobotPose();
     }
 
     const trail = snapshot.trajectory || [];
     if (trail.length) view3d.setTrajectory(trail);
+    else if (!active) view3d.setTrajectory([]);
   }
 
   /** 状态栏上的实时数据指示灯。 */
@@ -2367,7 +2375,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     resetScanAccumulation();
     if (!view3d) return;
     view3d.setTrajectory([]);
-    view3d.setRobotPose(0, 0, 0, 0);
+    view3d.clearRobotPose();
     view3d.clearStartPoseMarker();
     view3d.resetView();
     setMapEmpty(state.scene !== "map");
