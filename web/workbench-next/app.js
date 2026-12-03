@@ -334,6 +334,18 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       if (!api) return;
       try {
         const data = await api.request("/api/cloud");
+        // 传感器停了之后后端仍会留着最后一帧，若照画会让人以为还在建图。
+        // 建图/定位都没在跑时，收到数据也只清不画。
+        const active = state.backendMode === "mapping"
+          || state.backendMode === "localizing";
+        if (!active) {
+          if (state.lastScan) {
+            state.lastScan = null;
+            state.accumulatedScan = [];
+            if (view3d) view3d.setScanCloud(null);
+          }
+          return;
+        }
         if (data.count && data.stamp !== lastCloudStamp && data.points?.length) {
           lastCloudStamp = data.stamp;
           handleCloudFrame(data.points, data.frame);

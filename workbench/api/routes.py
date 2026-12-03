@@ -525,6 +525,10 @@ class Api:
         # 同时返回目录名：重名时 name 会重复，用目录名才唯一
         summary = moved.summary()
         summary["folder"] = moved.root.name
+        # 归档完成，清掉内存里残留的实时点云
+        ros = getattr(self.context, "ros", None)
+        if ros is not None and hasattr(ros, "clear_cloud"):
+            ros.clear_cloud()
         return Response.ok(message="已保存", project=summary)
 
     def _mapping_discard(self, data: dict) -> Response:
@@ -546,6 +550,9 @@ class Api:
         if found.stage == "bundle":
             return Response.bad("已完成打包的项目不能从这里删除")
         shutil.rmtree(found.root, ignore_errors=True)
+        ros = getattr(self.context, "ros", None)
+        if ros is not None and hasattr(ros, "clear_cloud"):
+            ros.clear_cloud()
         return Response.ok(message="已放弃并删除")
 
     # ── 手动控制 ──────────────────────────────────────────

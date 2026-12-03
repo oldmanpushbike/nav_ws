@@ -381,6 +381,18 @@ class RosBridge:
         with self._lock:
             self._trajectory = []
 
+    def clear_cloud(self) -> None:
+        """清掉缓存的点云与轨迹。
+
+        保存/丢弃建图后，前一帧的点不该继续被前端画出来。
+        """
+        with self._lock:
+            self.cloud.payload = None
+            self.cloud.count = 0
+            self._trajectory = []
+            self._cloud_times = []
+            self._odometry_sample = None
+
     def localization(self) -> dict:
         with self._lock:
             return self._localization_locked()
