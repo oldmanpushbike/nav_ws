@@ -139,34 +139,17 @@ function parsePcd(buffer) {
 }
 
 /**
- * 按高度分段着色。单一渐变在室内很难分辨地面与墙，用几段色带更直观：
- * 地面偏暖灰 → 低处偏青 → 中部米色 → 高处淡蓝，接近常见点云软件的习惯。
+ * 按高度着色，沿用原工作台的 HSL 彩虹映射：
+ *
+ *   hue = 0.66 * (1 - t)   t = (z - minZ) / range
+ *
+ * 低处蓝紫 → 中段绿 → 高处红，颜色连续变化，比固定色带更容易
+ * 看出地面、墙面、天花板各在哪一层。
  */
 function heightColor(z, minZ, maxZ) {
   const t = (z - minZ) / Math.max(maxZ - minZ, 1e-6);
-  // 色带：位置 / 颜色
-  const stops = [
-    [0.00, 0x7a8794], // 地面：深灰蓝
-    [0.10, 0x2f9e8f], // 地面附近：青绿
-    [0.35, 0xc9a86a], // 低墙：暖米
-    [0.65, 0xd8d2c4], // 中高：浅米
-    [1.00, 0x9fb6d4], // 天花板：淡蓝
-  ];
   const clamped = Math.min(1, Math.max(0, t));
-  let lo = stops[0];
-  let hi = stops[stops.length - 1];
-  for (let i = 1; i < stops.length; i++) {
-    if (clamped <= stops[i][0]) {
-      lo = stops[i - 1];
-      hi = stops[i];
-      break;
-    }
-  }
-  const span = hi[0] - lo[0] || 1;
-  const k = (clamped - lo[0]) / span;
-  const a = new THREE.Color(lo[1]);
-  const b = new THREE.Color(hi[1]);
-  return a.lerp(b, k);
+  return new THREE.Color().setHSL(0.66 * (1 - clamped), 0.85, 0.6);
 }
 
 /** 由点云生成 THREE.Points。按高度着色，便于分辨地面与墙壁。 */
@@ -433,7 +416,7 @@ export class MapView3D {
     positionAttr.array.set(limited.positions, 0);
     positionAttr.needsUpdate = true;
 
-    // 按高度着色
+    // 按高度着色，与静态地图同一套彩虹映射，便于对照建图效果
     let minZ = Infinity;
     let maxZ = -Infinity;
     for (let i = 2; i < limited.count * 3; i += 3) {
@@ -441,16 +424,11 @@ export class MapView3D {
       if (z < minZ) minZ = z;
       if (z > maxZ) maxZ = z;
     }
-    const span = Math.max(maxZ - minZ, 1e-6);
-    const low = new THREE.Color(0xff7ac4);
-    const high = new THREE.Color(0xb14de0);
-    const temp = new THREE.Color();
     for (let i = 0; i < limited.count; i++) {
-      const t = (limited.positions[i * 3 + 2] - minZ) / span;
-      temp.copy(low).lerp(high, Math.min(1, Math.max(0, t)));
-      colorAttr.array[i * 3] = temp.r;
-      colorAttr.array[i * 3 + 1] = temp.g;
-      colorAttr.array[i * 3 + 2] = temp.b;
+      const color = heightColor(limited.positions[i * 3 + 2], minZ, maxZ);
+      colorAttr.array[i * 3] = color.r;
+      colorAttr.array[i * 3 + 1] = color.g;
+      colorAttr.array[i * 3 + 2] = color.b;
     }
     colorAttr.needsUpdate = true;
 
