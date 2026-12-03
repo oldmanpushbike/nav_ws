@@ -140,6 +140,7 @@ class Api:
             "start": self._mapping_start,
             "finish": self._mapping_finish,
             "keep": self._mapping_keep,
+            "rename_and_keep": self._mapping_rename_keep,
             "discard": self._mapping_discard,
             "manual_enable": self._manual_enable,
             "manual_keepalive": self._manual_keepalive,
@@ -452,10 +453,7 @@ class Api:
         return _from_task(self.mapping.finish(self.projects, name))
 
     def _mapping_keep(self, data: dict) -> Response:
-        """保留本次录制。
-
-        新流程里 finish 已经完成命名归档，keep 只是兼容旧前端的入口。
-        """
+        """保留本次录制（不改名，兼容旧前端）。"""
         project = data.get("project")
         if not project:
             return Response.bad("请指定要保留的项目名")
@@ -464,6 +462,46 @@ class Api:
         except KeyError:
             return Response.missing("项目")
         return Response.ok(message="已保留", project=found.summary())
+
+    def _mapping_rename_keep(self, data: dict) -> Response:
+        """保存建图并命名。
+
+        建图结束时先用临时名归档，用户点「保存地图」才起正式名字。
+        这样命名发生在看到点云之后，比一开始就要求起名更合理。
+
+        命名 = 把目录改成 `<日期>_<名称>`，并更新 project.json 里的
+        name 字段。目录已存在同名时自动加后缀。
+        """
+        import shutil
+
+        project_name = str(data.get("project", "")).strip()
+        new_name = str(data.get("name", "")).strip()
+        if not project_name:
+            return Response.bad("缺少 project")
+        if not new_name:
+            return Response.bad("请给这张地图起个名字")
+        try:
+            found = self.projects.get(project_name)
+        except KeyError:
+            return Response.missing("项目")
+        if found.legacy:
+            return Response.bad("旧格式地图包不能改名")
+
+        resolved = self.projects.unique_name(new_name)
+        target = found.root.parent / resolved
+        try:
+            if found.root != target:
+                shutil.move(str(found.root), str(target))
+            moved = self.projects.get(target.name)
+            moved.name = new_name
+            moved.save()
+        except OSError as exc:
+            return Response.server_error(f"重命名失败: {exc}")
+
+        # 同时返回目录名：重名时 name 会重复，用目录名才唯一
+        summary = moved.summary()
+        summary["folder"] = moved.root.name
+        return Response.ok(message="已保存", project=summary)
 
     def _mapping_discard(self, data: dict) -> Response:
         """放弃本次录制。

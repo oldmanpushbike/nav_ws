@@ -351,6 +351,56 @@ class LayersApiTests(unittest.TestCase):
         self.assertEqual(response.payload["metadata"]["resolution"], 0.3)
 
 
+class RenameAndKeepTests(unittest.TestCase):
+    """保存时才命名：把临时项目改成用户起的名字。"""
+
+    def setUp(self):
+        self.api, self.store, self.project, self.tmp = build()
+        self.name = self.project.root.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_requires_name(self):
+        response = self.api.dispatch("rename_and_keep", {"project": self.name})
+        self.assertEqual(response.status, 400)
+        self.assertIn("名字", response.payload["error"])
+
+    def test_requires_project(self):
+        response = self.api.dispatch("rename_and_keep", {"name": "新名"})
+        self.assertEqual(response.status, 400)
+
+    def test_renames_directory_and_metadata(self):
+        old_root = self.project.root
+        response = self.api.dispatch("rename_and_keep", {
+            "project": self.name, "name": "三层走廊",
+        })
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.payload["project"]["name"], "三层走廊")
+        self.assertFalse(old_root.exists(), "旧目录应已移走")
+
+        moved = self.store.get(response.payload["project"]["name"])
+        self.assertEqual(moved.name, "三层走廊")
+        self.assertTrue(moved.root.name.endswith("三层走廊"))
+
+    def test_duplicate_name_gets_suffix_on_directory(self):
+        """重名时目录加后缀，但 name 字段保留用户起的名字。"""
+        first = self.api.dispatch("rename_and_keep",
+                                  {"project": self.name, "name": "同名"})
+        second_project = self.store.create("临时二")
+        second = self.api.dispatch("rename_and_keep", {
+            "project": second_project.root.name, "name": "同名",
+        })
+        self.assertEqual(second.status, 200)
+
+        self.assertNotEqual(first.payload["project"]["folder"],
+                            second.payload["project"]["folder"],
+                            "两个目录必须不同")
+        # 按目录名能各自取回
+        self.assertTrue(self.store.get(first.payload["project"]["folder"]).root.is_dir())
+        self.assertTrue(self.store.get(second.payload["project"]["folder"]).root.is_dir())
+
+
 class NoRosGuardTests(unittest.TestCase):
     """--no-ros 时不能拉起任何 ROS 进程。"""
 

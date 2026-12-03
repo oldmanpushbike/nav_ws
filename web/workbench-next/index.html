@@ -294,8 +294,10 @@
             >开始建图</button
           >
           <div class="btn-pair" id="pending-actions" hidden>
-            <button class="primary" id="keep-map">保留地图</button>
-            <button class="secondary discard-map" id="discard-map">放弃</button>
+            <button class="primary" id="keep-map">保存地图</button>
+            <button class="secondary discard-map" id="discard-map">
+              舍弃地图
+            </button>
           </div>
         </section>
         <button class="more-settings" id="settings-button">
@@ -326,10 +328,13 @@
               role="group"
               aria-label="显示方式"
             >
-              <button class="selected" data-view="map" aria-pressed="true">
-                点云</button
-              ><button data-view="grid" aria-pressed="false">栅格</button
-              ><button data-view="live" aria-pressed="false">实时</button>
+              <!-- 导航场景：点云 + 栅格 -->
+              <button class="selected" data-view="map" aria-pressed="true"
+                      data-for="nav">点云</button
+              ><button data-view="grid" aria-pressed="false" data-for="nav"
+                      >栅格</button
+              ><button data-view="live" aria-pressed="false" data-for="map"
+                      hidden>实时</button>
             </div>
             <button
               class="floating-button"
@@ -596,6 +601,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=29"></script>
+    <script type="module" src="app.js?v=31"></script>
   </body>
 </html>

@@ -132,6 +132,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   const api = workbenchApi;
 
+  //: 结束建图时先用这个名字暂存，用户点「保存地图」时才改成正式名字
+  const STATE_TEMP_PROJECT_NAME = "未命名建图";
+
   function requireApi() {
     return api;
   }
@@ -582,12 +585,32 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   // ── keep / discard ────────────────────────────────────
   $("#keep-map").onclick = async () => {
     if (!api) return;
+    // 保存时才让用户命名：此时已经录完，能对着点云判断该叫什么
+    const name = window.prompt("给这张地图起个名字", "一层门厅");
+    if (!name || !name.trim()) return;
+
+    state.busy = true;
+    updateMapping();
     try {
-      await api.action("keep", { project: state.projectName });
-      toast("已保留");
-      $("#pending-actions").hidden = true;
+      const result = await api.action("rename_and_keep", {
+        project: state.projectName,
+        name: name.trim(),
+      });
+      if (result && result.project) {
+        // 用目录名（唯一），重名时会带 _2 后缀
+        state.projectName = result.project.folder || result.project.name;
+        const label = $("#mapping-name");
+        if (label) label.textContent = result.project.name;
+      }
+      // 保存后进入预处理，接着把点云变成可导航的地图
+      state.stage = 3;
+      toast(`已保存为「${name.trim()}」`);
+      setStatus("点云已保存，下一步：预处理");
     } catch (error) {
       toast(error.message);
+    } finally {
+      state.busy = false;
+      updateMapping();
     }
   };
 
@@ -1103,6 +1126,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       b.setAttribute("aria-pressed", String(b.dataset.scene === scene));
     });
     $$("[data-panel]").forEach((p) => (p.hidden = p.dataset.panel !== scene));
+    syncViewButtons();
     updateView();
     updateLocal();
     if (scene === "map") updateMapping();
@@ -1829,8 +1853,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   });
   syncFullscreenButton();
   /**
-   * 三种视图，仿原工作台做成一排单选：
-   *   点云 = 静态地图，栅格 = 规划层，实时 = 雷达扫描
+   * 视图按场景区分，互不干扰：
+   *   建图 → 只有「实时」（看雷达扫到了什么）
+   *   导航 → 只有「点云」「栅格」（看地图与规划层）
+   *   不把三种堆在一起，避免操作时选错。
    */
   function updateView() {
     if (!view3d) return;
@@ -1855,6 +1881,26 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
           : "实时视图需要先启动建图或定位",
       );
     }
+  }
+
+  /** 按场景显示对应的视图按钮。 */
+  function syncViewButtons() {
+    const scene = state.scene;
+    $$("[data-view]").forEach((button) => {
+      const owner = button.dataset.for || "nav";
+      button.hidden = owner !== scene;
+    });
+    // 建图场景没有「当前视图」的概念，固定实时
+    if (scene === "map" && state.view !== "live") {
+      state.view = "live";
+    } else if (scene === "nav" && state.view === "live") {
+      state.view = "map";
+    }
+    $$("[data-view]").forEach((b) => {
+      const on = b.dataset.view === state.view;
+      b.classList.toggle("selected", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
   }
 
   /** 程序化切换视图（建图开始时自动切到实时用）。 */
@@ -2091,7 +2137,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       li.classList.toggle("current", i === active);
       li.classList.toggle("done", i < active);
     });
-    visible("#discard-map", state.stage === 2 && !state.busy);
+    // stage 2 = 录制完成待确认：主按钮让位给「保存地图 / 舍弃地图」
+    const pending = state.stage === 2 && !state.busy;
+    visible("#pending-actions", pending);
+    const mainButton = $("#mapping-action");
+    if (mainButton) mainButton.hidden = pending;
     visible("#ground-choice", state.stage === 5);
     $("#viewport").classList.toggle(
       "checking-ground",
@@ -2154,14 +2204,16 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         setStatus("建图中，实时视图等待雷达数据…");
         break;
       case "finish":
-        // 后端返回归档后的项目名与文件
+        // 后端已把点云归档到项目目录。这里**不直接进入预处理**，
+        // 先让用户决定保存还是舍弃 —— 录坏了的图不该顺理成章往下走。
         if (result && result.project) {
           state.mappingName = result.project;
           state.mappingFile = result.file || "";
+          state.projectName = result.project;
           const label = $("#mapping-name");
           if (label) label.textContent = result.project;
         }
-        state.stage = 3; // 归档即完成「保留」，直接进入预处理
+        state.stage = 2;   // 待保留
         break;
       case "process":
         if (result && result.file) state.mappingFile = result.file;
@@ -2233,15 +2285,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (state.stage === 1) {
-      // live 模式结束建图时必须命名；后端会直接归档到项目目录
-      const name = window.prompt("给这次建图起个名字", "一层门厅");
-      if (!name || !name.trim()) return;
-      await mappingStep("finish", { name: name.trim() },
-                        "等待点云写入并归档…", 3);
-      return;
-    }
-    if (state.stage === 2) {
-      await mappingStep("keep", {}, "归档本次地图…", 3);
+      // 结束建图只是停止录制并把点云暂存，不在这里命名。
+      // 命名放到「保存地图」时做，用户先看数据对不对再决定要不要。
+      await mappingStep("finish", { name: STATE_TEMP_PROJECT_NAME },
+                        "停止录制，暂存点云…", 2);
       return;
     }
     if (state.stage === 3) {
@@ -2339,6 +2386,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   // ── 启动 ──────────────────────────────────────────────
   initView3D();
   initRosbridge();
+  syncViewButtons();
   renderNav();
   refreshProjects().then(() => {
     renderProjectList();
