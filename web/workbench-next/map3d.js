@@ -618,8 +618,15 @@ export class MapView3D {
   /** 把相机框到当前可见内容。ROS 系：Z 是高度。 */
   resetView() {
     const box = new THREE.Box3();
-    this.groups.map.children.forEach((c) => box.expandByObject(c));
-    this.groups.compare.children.forEach((c) => box.expandByObject(c));
+    // 静态地图、对比点云、实时扫描都纳入取景范围。
+    // 建图时前两组是空的，只看 map/compare 会把相机停在默认位置，
+    // 实时点云可能刚好在视野外。
+    for (const name of ["map", "compare", "scan"]) {
+      this.groups[name].children.forEach((child) => {
+        if (child.userData.empty) return;
+        box.expandByObject(child);
+      });
+    }
 
     if (box.isEmpty()) {
       this.controls.target.set(0, 0, 0);

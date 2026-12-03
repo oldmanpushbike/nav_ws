@@ -346,8 +346,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (kind === "cloud" && payload.parsed && view3d) {
+      const firstFrame = !state.lastScan;
       state.lastScan = payload.parsed;
       renderScan();
+      // 建图时第一帧到了就把视角框过去，否则可能对着空处
+      if (firstFrame && state.scene === "map") view3d.resetView();
       return;
     }
     if (kind !== "message") return;
@@ -1930,6 +1933,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 程序化切换视图（建图开始时自动切到实时用）。 */
   function setView(mode) {
     state.view = mode;
+    // 实时视图不需要「未加载地图」遮罩
+    if (mode === "live") setMapEmpty(false);
     $$("[data-view]").forEach((b) => {
       const on = b.dataset.view === mode;
       b.classList.toggle("selected", on);
@@ -2227,6 +2232,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         // 新一轮建图：清掉上一轮的累积点，避免新旧混在一起
         resetScanAccumulation();
         setView("live");
+        // 重置取景：相机可能还停在上一张地图的位置
+        if (view3d) view3d.resetView();
         setStatus("建图中，实时视图等待雷达数据…");
         break;
       case "finish":
@@ -2419,7 +2426,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     // 不自动加载地图：进去是空的，等用户选并点「加载地图」
   });
   $("#current-map").textContent = "未选择";
-  setMapEmpty(true);
+  // 空状态按当前场景决定：导航场景才提示「还没有加载地图」
+  setMapEmpty(state.scene !== "map");
   startPolling();
   // 立刻拉一次，避免刷新后头一秒按钮状态是错的
   pollStatus();
