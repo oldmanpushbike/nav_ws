@@ -28,6 +28,13 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 
+def _atomic_copy(source: Path, target: Path) -> None:
+    """取消发生在复制中途时，不破坏上一次已完成的产物。"""
+    temporary = target.with_name(target.name + ".pending")
+    shutil.copy2(source, temporary)
+    temporary.replace(target)
+
+
 def _ground_module():
     import workbench_ground  # noqa: PLC0415
 
@@ -95,7 +102,7 @@ class PreprocessTask:
         produced = _find_latest_pcd(_WS_ROOT / "maps", since=source_path)
         if produced is None:
             return TaskResult.failure("处理完成但没有找到输出文件")
-        shutil.copy2(produced, target)
+        _atomic_copy(produced, target)
 
         project.mark_stage("prepared", source=source_path.name, voxel=voxel,
                            output=target.name)
@@ -157,10 +164,10 @@ class PreprocessTask:
         if not produced.is_file():
             return TaskResult.failure(f"找平后没有生成文件: {produced}")
         target = project.leveled_dir / "localization.pcd"
-        shutil.copy2(produced, target)
+        _atomic_copy(produced, target)
         transform_file = produced.parent / "processing.json"
         if transform_file.is_file():
-            shutil.copy2(transform_file, project.leveled_dir / "processing.json")
+            _atomic_copy(transform_file, project.leveled_dir / "processing.json")
 
         candidate = raw[candidate_index]
         project.mark_stage("leveled", ground_height=float(candidate["height"]),
@@ -272,4 +279,4 @@ def _merge_tree(source: Path, target: Path) -> None:
         if item.is_dir():
             _merge_tree(item, destination)
         elif not destination.exists():
-            shutil.copy2(item, destination)
+            _atomic_copy(item, destination)

@@ -171,6 +171,25 @@ class BridgeCallbackTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_graph_uses_actual_namespaces_and_preserves_duplicates(self):
+        from unittest.mock import Mock
+        bridge = RosBridge(autostart=False)
+        bridge._node = Mock()
+        bridge._node.get_node_names_and_namespaces.return_value = [
+            ('laser_mapping', '/'), ('controller', '/robot'), ('controller', '/robot')]
+        self.assertEqual(bridge.snapshot()['ros_nodes'],
+                         ['/laser_mapping', '/robot/controller', '/robot/controller'])
+
+    def test_unavailable_graph_is_unknown_not_empty(self):
+        from unittest.mock import Mock
+        bridge = RosBridge(autostart=False)
+        self.assertIsNone(bridge.snapshot()['ros_nodes'])
+        bridge._node = Mock()
+        bridge._node.get_node_names_and_namespaces.side_effect = RuntimeError('graph unavailable')
+        snapshot = bridge.snapshot()
+        self.assertIsNone(snapshot['ros_nodes'])
+        self.assertIn('graph unavailable', snapshot['ros_graph_error'])
+
     def setUp(self):
         self.bridge = RosBridge(autostart=False)
 

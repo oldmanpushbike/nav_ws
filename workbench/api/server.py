@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .routes import Api, Response
+from ..runtime.processing import ProcessingJobs
 
 #: 允许的请求体上限。动作都是小 JSON，超过这个多半是误用。
 MAX_BODY = 1 << 20
@@ -56,6 +57,9 @@ class WorkbenchServer:
     def __init__(self, api: Api, *, static_dir: Path | None = None,
                  host: str = "0.0.0.0", port: int = 8091):
         self.api = api
+        self.processing = ProcessingJobs()
+        if hasattr(api, "lifecycle"):
+            api.lifecycle.cancel_processing = self.processing.cancel
         self.static_dir = Path(static_dir) if static_dir else None
         self.host = host
         self.port = port
@@ -78,6 +82,7 @@ class WorkbenchServer:
         self._thread.start()
 
     def stop(self) -> None:
+        self.processing.cancel()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -136,6 +141,12 @@ class WorkbenchServer:
         action = str(data.get("action", "")).strip()
         if not action:
             return Response(400, {"ok": False, "error": "缺少 action"})
+        if action == "abort_processing":
+            self.processing.cancel()
+            return Response.ok(message="处理已中止，已完成阶段保留")
+        if action in ("process", "ground_propose", "level", "package"):
+            result = self.processing.run(self.api.projects.maps_root, action, data)
+            return Response(200 if result.get("ok") else 400, result)
         return self.api.dispatch(action, data)
 
 
@@ -240,7 +251,8 @@ def _make_handler(server: WorkbenchServer):
                 relative = "index.html" if path in ("/", "") else path.lstrip("/")
                 root = server.static_dir
                 candidate = (root / relative).resolve() if root else None
-                if candidate and candidate.is_file():
+                if (candidate and candidate.is_relative_to(root.resolve())
+                        and candidate.is_file()):
                     response = Response.file(candidate, _content_type(candidate))
                 else:
                     response = Response(404, {"ok": False, "error": "未找到"})
@@ -265,12 +277,25 @@ def _make_handler(server: WorkbenchServer):
         def do_POST(self):                  # noqa: N802
             if not self._host_allowed():
                 return self._reject_host()
+            # Host 白名单不等于 CSRF 防护：浏览器跨站请求也会带合法 Host。
+            origin = self.headers.get("Origin")
+            if origin and origin not in (
+                    "http://" + self.headers.get("Host", ""),
+                    "https://" + self.headers.get("Host", "")):
+                self.close_connection = True
+                return self._send(Response(403, {"ok": False, "error": "拒绝跨站操作"}))
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                self.close_connection = True
+                return self._send(Response(403, {"ok": False, "error": "拒绝跨站操作"}))
             parsed = urlparse(self.path)
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                length = 0
-            body = self.rfile.read(length) if 0 < length <= MAX_BODY else b""
+                length = -1
+            if length < 0 or length > MAX_BODY or self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                return self._send(Response(400, {"ok": False, "error": "无效的请求体长度"}))
+            body = self.rfile.read(length) if length else b""
             self._send(server.handle_post(parsed.path, body))
 
     return Handler

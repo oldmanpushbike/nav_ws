@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.8)
 project(open3d_loc)
 
+# Eigen/Open3D registration is too slow without compiler optimization.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
 endif()
@@ -79,5 +84,16 @@ ament_target_dependencies(open3d_loc_node
 
 install(TARGETS open3d_loc_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(test_initial_alignment tests/test_initial_alignment.cpp)
+  target_include_directories(test_initial_alignment PRIVATE include)
+  target_link_libraries(test_initial_alignment Eigen3::Eigen)
+  add_test(NAME initial_alignment COMMAND test_initial_alignment)
+  add_executable(test_registration_transform tests/test_registration_transform.cpp)
+  target_link_libraries(test_registration_transform open3d_loc_core)
+  add_test(NAME registration_transform COMMAND test_registration_transform)
+endif()
 
 ament_package()

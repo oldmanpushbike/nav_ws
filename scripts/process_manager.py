@@ -232,12 +232,14 @@ class ProcessManager:
         Returns a small report dict; raises ProcessError when the group could
         not be terminated or a port is still held by someone else.
         """
-        proc = self._procs.pop(name, None)
+        proc = self._procs.get(name)
         default_ports = SERVICE_PORTS.get(name, ())
         ports = tuple(dict.fromkeys((*expect_ports, *default_ports)))
 
         if proc is not None:
             proc.stop()
+            # 退出失败时保留管理句柄，允许再次停止并观测残留进程组。
+            self._procs.pop(name, None)
 
         report = {'name': name, 'ports': {}}
         problems = []

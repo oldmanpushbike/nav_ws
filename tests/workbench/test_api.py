@@ -270,6 +270,8 @@ class NavigateApiTests(unittest.TestCase):
         self.api.dispatch("start_nav", {"project": self.name})
         response = self.api.dispatch("kill_all_services", {})
         self.assertEqual(response.status, 200)
+        self.api.lifecycle._thread.join(2)
+        self.assertEqual(self.api.lifecycle.shutdown["state"], "completed")
 
 
 class ProjectPcdApiTests(unittest.TestCase):

@@ -28,7 +28,7 @@ try:                                          # 允许纯离线测试时没有 r
     from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
     from nav_msgs.msg import Odometry, Path
     from sensor_msgs.msg import PointCloud2
-    from std_msgs.msg import String
+    from std_msgs.msg import String, Bool
     _ROS_AVAILABLE = True
 except ImportError:                           # pragma: no cover - 只在无 ROS 环境触发
     _ROS_AVAILABLE = False
@@ -163,6 +163,7 @@ class PathSample:
     frame_id: str
     last_point: tuple[float, float, float] | None
     stamp: float
+    points: list = field(default_factory=list)
 
 
 class RosBridge:
@@ -182,6 +183,7 @@ class RosBridge:
         self.cloud = TopicState()
         self.localization_status = TopicState()
         self.controller_status = TopicState()
+        self.bridge_status = TopicState()
         self.planned_path = TopicState()
         self.goal = TopicState()
 
@@ -234,8 +236,11 @@ class RosBridge:
             node.create_subscription(String, "/controller/status",
                                      self._on_controller, 10)
             node.create_subscription(Path, "/planned_path", self._on_path, 10)
+            node.create_subscription(Bool, "/go2w_cmd_enabled", self._on_bridge, 10)
 
             self._odom_pub = node.create_publisher(Twist, "/web_cmd_vel", 10)
+            self._stop_pub = node.create_publisher(Twist, "/cmd_vel", 10)
+            self._enable_pub = node.create_publisher(Bool, "/go2w_cmd_enable", 10)
             self._pose_pub = node.create_publisher(
                 PoseWithCovarianceStamped, "/initialpose", 10)
             self._goal_pub = node.create_publisher(
@@ -331,6 +336,25 @@ class RosBridge:
             self.controller_status.received_at = self._stamp()
             self.controller_status.count += 1
 
+    def _on_bridge(self, msg: Any) -> None:
+        with self._lock:
+            self.bridge_status.payload = bool(msg.data)
+            self.bridge_status.received_at = self._stamp()
+            self.bridge_status.count += 1
+
+    def clear_path(self) -> None:
+        with self._lock:
+            self.planned_path = TopicState()
+            self._path_sample = None
+
+    def clear_runtime(self) -> None:
+        self.clear_localization()
+        self.clear_path()
+        self.clear_cloud()
+        with self._lock:
+            self.controller_status = TopicState()
+            self.goal = TopicState()
+
     def _on_path(self, msg: Any) -> None:
         poses = msg.poses
         last = None
@@ -338,9 +362,14 @@ class RosBridge:
             position = poses[-1].pose.position
             last = (float(position.x), float(position.y), float(position.z))
         stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        stride = max(1, -(-len(poses) // 2000))
+        sampled = [[float(p.pose.position.x), float(p.pose.position.y), float(p.pose.position.z)]
+                   for p in poses[::stride]]
+        if last and (not sampled or sampled[-1] != list(last)):
+            sampled.append(list(last))
         sample = PathSample(
             count=len(poses), frame_id=msg.header.frame_id,
-            last_point=last, stamp=stamp,
+            last_point=last, stamp=stamp, points=sampled,
         )
         with self._lock:
             self._path_sample = sample
@@ -393,6 +422,11 @@ class RosBridge:
             self._cloud_times = []
             self._odometry_sample = None
 
+    def clear_localization(self) -> None:
+        """新定位会话不得沿用上一张地图/上次启动的 accepted 与变换。"""
+        with self._lock:
+            self.localization_status = TopicState()
+
     def localization(self) -> dict:
         with self._lock:
             return self._localization_locked()
@@ -405,11 +439,21 @@ class RosBridge:
     # 在 snapshot() 里再调加锁版本会直接死锁。
     def _localization_locked(self) -> dict:
         payload = self.localization_status.payload
-        return dict(payload) if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            return {}
+        result = dict(payload)
+        result["fresh"] = self.localization_status.fresh()
+        result["age"] = self.localization_status.age()
+        if not result["fresh"]:
+            result["accepted"] = False
+            result["reason"] = "定位状态已过期"
+        return result
 
     def _controller_locked(self) -> dict:
         payload = self.controller_status.payload
-        return dict(payload) if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            return {}
+        return {**payload, "fresh": self.controller_status.fresh(), "age": self.controller_status.age()}
 
     def localization_text(self) -> str:
         """原始状态文本，解码失败时用于排查。"""
@@ -420,6 +464,18 @@ class RosBridge:
     def snapshot(self) -> dict:
         """一次性取回全部状态，供 /api/status 使用。"""
         now = time.monotonic()
+        # ROS 图是节点存在性的唯一来源，不能用 PID、端口或收到点云代替。
+        nodes = None
+        graph_error = ""
+        node = self._node
+        if node is not None:
+            try:
+                nodes = sorted(
+                    (namespace.rstrip("/") + "/" + name)
+                    for name, namespace in node.get_node_names_and_namespaces()
+                )
+            except Exception as exc:  # 节点退出或 DDS 图暂时不可读时报告未知
+                graph_error = str(exc)
         with self._lock:
             odom = self._odometry_sample
             path = self._path_sample
@@ -428,13 +484,33 @@ class RosBridge:
             cloud_age = cloud.age(now)
             path_age = self.planned_path.age(now)
             hz = self._cloud_hz_locked()
+            localization = self._localization_locked()
+            map_pose = None
+            map_trajectory = []
+            if odom and localization.get("accepted") and localization.get("transform"):
+                from .transforms import body_pose_in_map
+                try:
+                    map_pose = body_pose_in_map(localization["transform"], {
+                        "x": odom.x, "y": odom.y, "z": odom.z,
+                        "roll": odom.roll, "pitch": odom.pitch, "yaw": odom.yaw,
+                        "fresh": self.odometry.fresh(now=now),
+                    })
+                    map_pose.update(fresh=True, frame_id="map", child_frame_id=odom.child_frame_id)
+                    transform = localization["transform"]
+                    map_trajectory = [[sum(transform[i][k] * point[k] for k in range(3)) + transform[i][3]
+                                       for i in range(3)] for point in self._trajectory]
+                except (ValueError, TypeError, KeyError, IndexError):
+                    map_pose = None
             return {
                 "ros_available": _ROS_AVAILABLE,
                 "ros_running": self._node is not None,
+                "ros_nodes": nodes,
+                "ros_graph_error": graph_error,
                 "errors": list(self._errors[-5:]),
                 "odometry": None if odom is None else {
                     "x": round(odom.x, 4), "y": round(odom.y, 4), "z": round(odom.z, 4),
                     "yaw": round(odom.yaw, 4),
+                    "roll": round(odom.roll, 4), "pitch": round(odom.pitch, 4),
                     "frame_id": odom.frame_id,
                     "fresh": self.odometry.fresh(now=now),
                     "age": None if odom_age is None else round(odom_age, 3),
@@ -447,11 +523,17 @@ class RosBridge:
                     "hz": hz,
                 },
                 "trajectory": [list(p) for p in self._trajectory],
-                "localization": self._localization_locked(),
+                "localization": localization,
+                "map_pose": map_pose,
+                "map_trajectory": map_trajectory,
                 "controller": self._controller_locked(),
+                "command_bridge": {"enabled": self.bridge_status.payload,
+                                   "fresh": self.bridge_status.fresh(),
+                                   "age": self.bridge_status.age()},
                 "path": None if path is None else {
                     "count": path.count,
                     "last_point": path.last_point,
+                    "points": path.points, "frame_id": path.frame_id,
                     "stamp": path.stamp,
                     "fresh": self.planned_path.fresh(now=now),
                     "age": None if path_age is None else round(path_age, 3),
@@ -496,6 +578,8 @@ class RosBridge:
             msg = String()
             msg.data = json.dumps({"action": action, **(payload or {})},
                                   ensure_ascii=False)
+            if action == "nav_execute":
+                self._enable_pub.publish(Bool(data=True))
             self._action_pub.publish(msg)
             return True
         except Exception as exc:              # noqa: BLE001
@@ -516,9 +600,16 @@ class RosBridge:
     def publish_stop(self) -> bool:
         if self._node is None:
             return False
-        try:
-            self._odom_pub.publish(Twist())
-            return True
-        except Exception as exc:              # noqa: BLE001
-            self._errors.append(f"发布停车失败: {exc}")
-            return False
+        results = [self.publish_action("nav_stop")]
+        # 每条尽力发送，某一条失败不能阻止其余停车通道。
+        for publisher, message in (
+            (self._enable_pub, Bool(data=False)),
+            (self._odom_pub, Twist()), (self._stop_pub, Twist()),
+        ):
+            try:
+                publisher.publish(message)
+                results.append(True)
+            except Exception as exc:  # noqa: BLE001
+                self._errors.append(f"发布停车失败: {exc}")
+                results.append(False)
+        return all(results)

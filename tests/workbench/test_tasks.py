@@ -312,7 +312,10 @@ class LocalizeGuardTests(unittest.TestCase):
             def radar_height_for(self, x, y, z):
                 return 0.36
 
-        task = LocalizeTask(make_context())
+        task = LocalizeTask(make_context(ros=FakeRos(snapshot={"odometry": {
+            "x": 0.5, "y": 0.0, "z": 0.02, "yaw": 1.57,
+            "roll": 0.0, "pitch": 0.0, "fresh": True,
+        }})))
         result = task.refine_pose(project, pose.id, {
             "accepted": True,
             "fitness": 0.93,
@@ -322,7 +325,9 @@ class LocalizeGuardTests(unittest.TestCase):
         })
         self.assertTrue(result.ok)
         refreshed = project.poses_store().get(pose.id)
-        self.assertAlmostEqual(refreshed.x, 3.0)
+        self.assertAlmostEqual(refreshed.x, 3.5)
+        self.assertAlmostEqual(refreshed.z, 0.44)
+        self.assertAlmostEqual(refreshed.yaw, 1.57)
         self.assertEqual(refreshed.source, "refined")
         self.assertAlmostEqual(project.radar_height, 0.36)
         self.assertEqual(project.radar_height_source, "refined")
@@ -471,7 +476,7 @@ class NavigateReadinessTests(unittest.TestCase):
         result = task.stop()
         self.assertTrue(result.ok)
         self.assertTrue(result.data["needs_replan"])
-        self.assertEqual(ros.stops, 1)
+        self.assertEqual(ros.stops, 2)  # 启动栈先禁用运动，随后显式停止。
 
         state = task.readiness(self._status())
         self.assertFalse(state["ready"])

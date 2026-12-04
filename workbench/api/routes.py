@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ from ..tasks.base import TaskResult
 from ..tasks.mapping import LocalizeTask, MappingTask, SensorStack
 from ..tasks.navigate import NavigateTask, SpeedLimitTask
 from ..tasks.preprocess import PackageTask, PreprocessTask
+from ..tasks.lifecycle import Lifecycle
 
 
 @dataclass
@@ -134,6 +136,7 @@ class Api:
         self.preprocess = PreprocessTask(context)
         self.package = PackageTask(context)
         self.speed = SpeedLimitTask(context)
+        self.lifecycle = Lifecycle(context, self.mapping, self.localize, self.navigate)
 
         self.actions: dict[str, Callable[[dict], Response]] = {
             "project_create": self._project_create,
@@ -161,6 +164,8 @@ class Api:
             "nav_execute": self._nav_execute,
             "nav_stop": self._nav_stop,
             "nav_close": self._nav_close,
+            "shutdown_navigation": self._shutdown_navigation,
+            "stop_motion": self._stop_motion,
             "nav_speed_limit": self._nav_speed,
             "kill_all_services": self._kill_all,
         }
@@ -230,6 +235,7 @@ class Api:
             stopped=self.navigate._stopped,
         )
 
+        session = self.lifecycle.observe(snapshot)
         telemetry = dict(
             trajectory=snapshot.get("trajectory") or [],
             pose=snapshot.get("odometry"),
@@ -253,7 +259,8 @@ class Api:
                 "localization": self.localize.status(),
                 "navigation": self.navigate.status(),
             },
-            readiness=self.navigate.readiness(snapshot),
+            readiness=session["navigation"]["readiness"],
+            session=session,
         )
 
     def projects_list(self) -> Response:
@@ -323,7 +330,7 @@ class Api:
                 return Response.bad("点云为空")
             finite = np.isfinite(points).all(axis=1)
             points = points[finite]
-            step = max(1, len(points) // max_points)
+            step = max(1, -(-len(points) // max_points))
             sampled = points[::step]
             return Response.ok(
                 file=relative_file,
@@ -401,7 +408,7 @@ class Api:
     # ── 写 ────────────────────────────────────────────────
     #: 会拉起 ROS 进程的动作。--no-ros 时直接拒绝，避免误启动机器人侧服务。
     PROCESS_ACTIONS = frozenset({
-        "start", "localize", "start_nav", "nav_execute", "kill_all_services",
+        "start", "localize", "start_nav", "nav_execute", "kill_all_services", "shutdown_navigation", "stop_motion",
     })
 
     def dispatch(self, action: str, data: dict) -> Response:
@@ -413,6 +420,9 @@ class Api:
                 "当前以 --no-ros 运行，不能启动 ROS 服务；"
                 "需要实际操作请去掉 --no-ros 重新启动")
         try:
+            if action in self.lifecycle.COMMANDS:
+                with self.lifecycle.command(action):
+                    return handler(data)
             return handler(data)
         except ValueError as exc:
             return Response.bad(str(exc))
@@ -468,6 +478,8 @@ class Api:
 
     # ── 建图 ──────────────────────────────────────────────
     def _mapping_start(self, data: dict) -> Response:
+        if self.localize.active or self.navigate.active:
+            return Response.bad("请先结束当前定位/导航会话，再开始建图")
         return _from_task(self.mapping.start())
 
     def _mapping_finish(self, data: dict) -> Response:
@@ -579,7 +591,8 @@ class Api:
     # ── 预处理 ────────────────────────────────────────────
     def _process(self, data: dict) -> Response:
         project = self._project_of(data)
-        voxel = _number(data, "voxel", 0.05)
+        # 无控件流程固定默认 5 cm；兼容旧页面传来的 null / 空字符串。
+        voxel = 0.05 if data.get("voxel") in (None, "") else _number(data, "voxel")
         return _from_task(self.preprocess.run(project, source=data.get("source"),
                                               voxel=voxel))
 
@@ -624,13 +637,15 @@ class Api:
 
     def _package(self, data: dict) -> Response:
         project = self._project_of(data)
-        resolution = _number(data, "resolution", 0.3)
-        radius = _number(data, "robot_radius", 0.25)
+        resolution = 0.3 if data.get("resolution") in (None, "") else _number(data, "resolution")
+        radius = 0.25 if data.get("robot_radius") in (None, "") else _number(data, "robot_radius")
         return _from_task(self.package.run(project, resolution=resolution,
                                            robot_radius=radius))
 
     # ── 定位 ──────────────────────────────────────────────
     def _localize_start(self, data: dict) -> Response:
+        if self.mapping.active or self.navigate.active:
+            return Response.bad("请先结束建图或当前导航会话，再启动新的定位")
         project = self._project_of(data)
         sampler = self._sampler(project)
         initial = None
@@ -643,7 +658,7 @@ class Api:
                 pitch=_number(manual, "pitch", 0.0),
                 z=_number(manual, "z", 0.0) if manual.get("z") is not None
                 else (sampler.resolve_z(float(manual["x"]), float(manual["y"]),
-                                        project.radar_height) if sampler else 0.0),
+                                        project.radar_height) if sampler else project.radar_height),
             )
         return _from_task(self.localize.start(
             project=project,
@@ -657,9 +672,9 @@ class Api:
         """手动提交初始位姿。
 
         两条路径：
-        - 给了 manual_pose：启动时已作为 init_* 参数传给定位节点，这里
-          再发一次 /initialpose，等价于让后端重新对齐。
-        - 只给坐标：直接发布，适合 python 后端。
+        两个后端均通过 /initialpose 接收地图中的 IMU/body 位置和朝向。
+        角度统一为弧度；C++ 节点收到后撤销旧定位并重新验证。
+        这不是直接指定 map<-camera_init，需结合当前里程计与重力换算。
         """
         project = self._project_of(data)
         pose = data.get("manual_pose") or data
@@ -686,6 +701,8 @@ class Api:
         )
 
     def _localize_stop(self, data: dict) -> Response:
+        if self.navigate.active:
+            return Response.bad("导航栈仍在运行，请使用结束导航关闭整套会话")
         return _from_task(self.localize.stop())
 
     def _sampler(self, project):
@@ -758,7 +775,11 @@ class Api:
 
     # ── 导航 ──────────────────────────────────────────────
     def _nav_start(self, data: dict) -> Response:
+        if self.mapping.active:
+            return Response.bad("正在建图，不能同时启动导航")
         project = self._project_of(data)
+        if self.localize.active and self.localize.project and self.localize.project.root != project.root:
+            return Response.bad("导航地图必须与当前定位地图一致，请先结束当前会话")
         return _from_task(self.navigate.start(
             project=project,
             controller_mode=str(data.get("controller_mode", "unified")),
@@ -768,19 +789,36 @@ class Api:
         pose_id = data.get("pose_id")
         if pose_id:
             project = self._project_of(data)
+            if self.navigate.active and self.navigate.project and self.navigate.project.root != project.root:
+                return Response.bad("目标点位必须属于当前导航地图")
             try:
                 pose = project.poses_store().get(str(pose_id))
             except KeyError:
                 return Response.missing("点位")
-            return _from_task(self.navigate.set_goal(pose.x, pose.y, pose.z,
-                                                     pose.yaw))
-        return _from_task(self.navigate.set_goal(
-            _number(data, "x"), _number(data, "y"),
-            _number(data, "z", 0.0), _number(data, "yaw", 0.0),
-        ))
+            values = (pose.x, pose.y, pose.z, pose.yaw)
+        else:
+            if data.get("x") is None or data.get("y") is None:
+                return Response.bad("请先选择目的地点位，或在地图上选点（目标坐标不完整）")
+            values = (_number(data, "x"), _number(data, "y"),
+                      _number(data, "z", 0.0), _number(data, "yaw", 0.0))
+        if not all(math.isfinite(value) for value in values):
+            return Response.bad("目标坐标无效，请重新选择或标定目的地点位")
+        result = self.navigate.set_goal(*values)
+        if result.ok and pose_id:
+            self.navigate._goal["pose_id"] = str(pose_id)
+        return _from_task(result)
 
     def _nav_execute(self, data: dict) -> Response:
-        return _from_task(self.navigate.execute(self.context.ros_snapshot()))
+        if any(key in data for key in ("server_id", "run_id", "goal_revision")):
+            if (data.get("server_id") != self.lifecycle.server_id or
+                    data.get("run_id") != self.navigate.run_id or
+                    data.get("goal_revision") != self.navigate._goal_revision):
+                return Response.bad("导航会话或目标已变更，请重新确认当前目标后执行")
+        snapshot = self.context.ros_snapshot()
+        readiness = self.lifecycle.observe(snapshot)["navigation"]["readiness"]
+        if not readiness["ready"]:
+            return Response.bad("不能执行：" + "；".join(readiness["reasons"]), readiness=readiness)
+        return _from_task(self.navigate.execute(snapshot))
 
     def _nav_stop(self, data: dict) -> Response:
         return _from_task(self.navigate.stop(full=False))
@@ -791,13 +829,18 @@ class Api:
     def _nav_speed(self, data: dict) -> Response:
         return _from_task(self.speed.set(_number(data, "limit")))
 
+    def _shutdown_navigation(self, data: dict) -> Response:
+        operation = self.lifecycle.request_shutdown()
+        return Response.ok(operation=operation, message="已受理关停请求，完成情况请查看会话状态")
+
+    def _stop_motion(self, data: dict) -> Response:
+        published = self.context.publish_stop()
+        self.navigate._stopped = True
+        self.navigate._executing = False
+        if not published:
+            return Response.bad("停车请求未完整发送，请检查控制链路或使用实体急停")
+        return Response.ok(message="已发送停车请求，尚不代表机械停止已确认")
+
     # ── 全局 ──────────────────────────────────────────────
     def _kill_all(self, data: dict) -> Response:
-        held = self.context.runtime.stop_all()
-        self.mapping._active = False
-        self.localize._active = False
-        self.navigate._active = False
-        if held:
-            return Response(200, {"ok": True, "message": "已停止，但端口仍被占用",
-                                  "held": held})
-        return Response.ok(message="所有服务已停止")
+        return self._shutdown_navigation(data)

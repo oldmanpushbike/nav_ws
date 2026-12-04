@@ -31,7 +31,7 @@ class SensorStack:
         self.context = context
 
     def start(self, *, params_file: Path | None = None,
-              warmup: float = LIO_WARMUP) -> TaskResult:
+              save_map: bool = False, warmup: float = LIO_WARMUP) -> TaskResult:
         """启动传感器，**立即返回**，不等 LIO 预热。
 
         原来这里同步等最多 8 秒，前端点「开始建图」后请求一直挂着，
@@ -56,6 +56,9 @@ class SensorStack:
             lio_args = ["ros2", "run", "fast_lio", "fastlio_mapping", "--ros-args",
                         "--params-file", str(params_file or
                                               _WS_ROOT / "src/FAST_LIO_ROS2/config/mid360.yaml")]
+            # 建图必须显式开启退出时全图保存；定位不可覆盖录制文件。
+            lio_args += ["-p", f"pcd_save.pcd_save_en:={'true' if save_map else 'false'}",
+                         "-p", "pcd_save.interval:=-1"]
             runtime.spawn("fastlio", lio_args)
         except Exception as exc:              # noqa: BLE001 - 拉起失败要回滚
             self.stop()
@@ -103,9 +106,8 @@ class MappingTask(Task):
         self._started_mtime = 0.0
 
     def _start(self, **kwargs: Any) -> TaskResult:
-        if _RAW_SCANS.is_file():
-            self._started_mtime = _RAW_SCANS.stat().st_mtime
-        result = self._stack.start(params_file=kwargs.get("params_file"))
+        self._started_mtime = _RAW_SCANS.stat().st_mtime if _RAW_SCANS.is_file() else 0.0
+        result = self._stack.start(params_file=kwargs.get("params_file"), save_map=True)
         if not result.ok:
             return result
         return TaskResult.success("建图已开始，请手动移动机器人")
@@ -125,13 +127,18 @@ class MappingTask(Task):
         原工作台用 finally 保证这一点，这里照做。
         """
         try:
+            # FAST-LIO 在 spin 退出后才写完整 scans.pcd。
+            # 必须等待托管进程退出，绝不能先复制旧文件再停止。
+            held = self._stack.stop()
+            if held:
+                return TaskResult.failure("停止录制未完成，不能归档：" + ", ".join(held))
             if not name.strip():
                 return TaskResult.failure("请给这次建图起个名字")
             if not _RAW_SCANS.is_file():
                 return TaskResult.failure("没有找到 scans.pcd，请确认建图时雷达有数据")
             if _RAW_SCANS.stat().st_size == 0:
                 return TaskResult.failure("scans.pcd 为空，本次建图没有有效点云")
-            if _RAW_SCANS.stat().st_mtime < self._started_mtime:
+            if _RAW_SCANS.stat().st_mtime <= self._started_mtime:
                 return TaskResult.failure(
                     "scans.pcd 不是本次建图产生的，请确认已启动建图")
 
@@ -147,13 +154,8 @@ class MappingTask(Task):
                 file=str(project.raw_dir / "scans.pcd"),
             )
         finally:
-            # 一定要停：LIO 与雷达都释放掉，下次建图才能重新启动
-            held = self._stack.stop()
             self._active = False
             self._started_at = None
-            if held:
-                self.context.emit("task_error", {
-                    "task": "mapping", "message": f"端口未释放: {held}"})
 
 
 class LocalizeTask(Task):
@@ -190,24 +192,31 @@ class LocalizeTask(Task):
             return TaskResult.failure(
                 "请选择启动方式：从固定点位启动，或在地图上指定位姿")
 
+        if self.context.ros is not None and hasattr(self.context.ros, "clear_localization"):
+            self.context.ros.clear_localization()
         result = self._stack.start(params_file=kwargs.get("params_file"))
         if not result.ok:
             return result
 
         if backend == "open3d":
             args = ["ros2", "run", "open3d_loc", "open3d_loc_node", "--ros-args",
+                    "--params-file", str(_WS_ROOT / "src/open3d_loc_ros2/config/open3d_loc.yaml"),
                     "-p", f"map_path:={pcd}",
                     "-p", "odometry_topic:=/Odometry",
                     "-p", "scan_topic:=/cloud_registered"]
             if initial:
-                for key, value in initial.items():
-                    args += ["-p", f"init_{key}:={value}"]
+                for key in ("x", "y", "z", "roll", "pitch", "yaw"):
+                    if key in initial:
+                        args += ["-p", f"init_{key}:={float(initial[key])}"]
         else:
             args = ["ros2", "run", "fast_lio_localization", "global_localization.py",
                     "--ros-args", "-p", f"pcd_map_path:={pcd}",
                     "-p", "automatic_initialization:=false"]
 
         self.context.runtime.spawn("localization", args)
+        self.backend = backend
+        self.pose_id = pose_id or ""
+        self.initial_pose = initial or {}
         return TaskResult.success(
             "定位已启动" + ("（使用了点位初值）" if pose_id else ""),
             backend=backend,
@@ -227,10 +236,13 @@ class LocalizeTask(Task):
         if not transform:
             return TaskResult.failure("定位结果缺少位姿矩阵")
 
-        x, y, z = float(transform[0][3]), float(transform[1][3]), float(transform[2][3])
-        yaw = float(status.get("yaw", 0.0))
-        roll = float(status.get("roll", 0.0))
-        pitch = float(status.get("pitch", 0.0))
+        from ..runtime.transforms import body_pose_in_map
+        try:
+            body = body_pose_in_map(transform, self.context.ros_snapshot().get("odometry"))
+        except (ValueError, TypeError, KeyError) as exc:
+            return TaskResult.failure(str(exc))
+        x, y, z = body["x"], body["y"], body["z"]
+        yaw, roll, pitch = body["yaw"], body["roll"], body["pitch"]
         fitness = float(status.get("fitness", 0.0))
 
         store = project.poses_store()
@@ -251,10 +263,17 @@ class LocalizeTask(Task):
         )
 
     def stop(self) -> TaskResult:
-        self.context.runtime.stop("localization")
-        self._stack.stop()
+        held = self.context.runtime.stop("localization")
+        held += self._stack.stop()
+        remaining = [name for name in self.process_names if self.context.runtime.running(name)]
+        if held or remaining:
+            self._active = bool(remaining)
+            return TaskResult.failure("定位关闭未完成：" + "；".join(map(str, held + remaining)), remaining=remaining)
         self._active = False
+        self.project = None
         self._started_at = None
+        if self.context.ros is not None and hasattr(self.context.ros, "clear_localization"):
+            self.context.ros.clear_localization()
         self.context.emit("task_stopped", {"task": type(self).__name__})
         return TaskResult.success("定位已停止")
 

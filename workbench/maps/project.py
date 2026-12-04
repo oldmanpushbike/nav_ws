@@ -178,6 +178,7 @@ class Project:
     def summary(self) -> dict:
         return {
             "name": self.name,
+            "folder": self.root.name,
             "created": self.created,
             "stage": self.stage,
             "legacy": self.legacy,

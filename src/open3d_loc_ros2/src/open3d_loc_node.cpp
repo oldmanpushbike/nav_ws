@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -28,8 +29,13 @@
 #include <Eigen/Core>
 #include <Eigen/Dense>
 #include <Eigen/Geometry>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -44,6 +50,8 @@
 #include <open3d/io/PointCloudIO.h>
 #include <open3d/pipelines/registration/Registration.h>
 #include "open3d_loc/registration.hpp"
+#include "open3d_loc/initial_alignment.hpp"
+#include "open3d_loc/gravity_initializer.hpp"
 
 namespace open3d_loc
 {
@@ -104,11 +112,20 @@ public:
   Open3dLocNode()
   : Node("open3d_loc")
   {
+    omp_threads_ = std::max<int>(1, declare_parameter<int>("omp_threads", 2));
+#ifdef _OPENMP
+    omp_set_num_threads(omp_threads_);
+#endif
     map_path_ = declare_parameter<std::string>("map_path", "");
     odom_topic_ = declare_parameter<std::string>("odometry_topic", "/Odometry");
     scan_topic_ = declare_parameter<std::string>("scan_topic", "/cloud_registered");
     map_frame_ = declare_parameter<std::string>("map_frame", "map");
     odom_frame_ = declare_parameter<std::string>("odom_frame", "camera_init");
+    imu_topic_ = declare_parameter<std::string>("imu_topic", "/livox/imu");
+    gravity_alignment_ = declare_parameter<bool>("gravity_alignment", true);
+    gravity_min_samples_ = std::max<int>(10, declare_parameter<int>("gravity_min_samples", 50));
+    gravity_initializer_ = GravityInitializer(gravity_min_samples_);
+    init_confirmations_ = std::max<int>(1, declare_parameter<int>("init_confirmations", 3));
 
     voxel_size_ = declare_parameter<double>("voxel_size", 0.3);
     max_points_source_ = declare_parameter<int>("max_points_source", 50000);
@@ -121,6 +138,9 @@ public:
       "max_correction_translation", 0.6);
     max_correction_angle_deg_ = declare_parameter<double>(
       "max_correction_angle_deg", 12.0);
+    max_init_translation_ = declare_parameter<double>("max_init_translation", 3.0);
+    max_init_angle_deg_ = declare_parameter<double>("max_init_angle_deg", 25.0);
+    max_inlier_rmse_ = declare_parameter<double>("max_inlier_rmse", 0.25);
     init_pose_ = {
       declare_parameter<double>("init_x", 0.0),
       declare_parameter<double>("init_y", 0.0),
@@ -141,7 +161,6 @@ public:
     }
 
     loadMap();
-    last_icp_finished_ = now();
 
     status_pub_ = create_publisher<std_msgs::msg::String>(
       "/workbench/localization_status", 10);
@@ -150,13 +169,28 @@ public:
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("/map_to_odom", 10);
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
+    // Sensor reception and queued initial-pose requests must continue during ICP.
+    // Only the timer mutates registration state; request generations invalidate
+    // an in-flight result before it can be accepted.
+    sensor_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions sensor_options;
+    sensor_options.callback_group = sensor_group_;
     const auto sensor_qos = rclcpp::SensorDataQoS();
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       odom_topic_, sensor_qos,
-      [this](const nav_msgs::msg::Odometry::SharedPtr msg) {onOdom(msg);});
+      [this](const nav_msgs::msg::Odometry::SharedPtr msg) {onOdom(msg);}, sensor_options);
     scan_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       scan_topic_, sensor_qos,
-      [this](const sensor_msgs::msg::PointCloud2::SharedPtr msg) {onScan(msg);});
+      [this](const sensor_msgs::msg::PointCloud2::SharedPtr msg) {onScan(msg);}, sensor_options);
+
+    imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+      imu_topic_, sensor_qos,
+      [this](const sensor_msgs::msg::Imu::SharedPtr msg) {onImu(msg);}, sensor_options);
+    initial_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+      "/initialpose", 10,
+      [this](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) {
+        onInitialPose(msg);
+      }, sensor_options);
 
     const auto period = std::chrono::duration<double>(std::max(0.1, loc_period_));
     timer_ = create_wall_timer(
@@ -182,10 +216,11 @@ private:
     }
     map_raw_ = std::make_shared<open3d::geometry::PointCloud>(
       map_raw_->RemoveNonFinitePoints(true, true));
-    // Normals are required by point-to-plane ICP.
-    map_raw_->EstimateNormals(
-      open3d::geometry::KDTreeSearchParamHybrid(voxel_size_ * 2, 30));
-    map_raw_->OrientNormalsToAlignWithDirection();
+    // Cache the finest registration resolution once. Re-cropping/re-voxelizing
+    // hundreds of thousands of dense map points every second wastes CPU;
+    // registrationEvaluate already scores at this same resolution.
+    map_raw_ = map_raw_->VoxelDownSample(voxel_size_);
+    // Normals are estimated on each voxelized crop inside multi-scale ICP.
 
     RCLCPP_INFO(
       get_logger(), "map loaded: %zu points", map_raw_->points_.size());
@@ -194,6 +229,12 @@ private:
   // ------------------------------------------------------------------- input
   void onOdom(const nav_msgs::msg::Odometry::SharedPtr msg)
   {
+    if (msg->header.frame_id != odom_frame_ || !poseToMatrix(msg->pose.pose).allFinite()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      has_odom_ = false;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "invalid odometry frame or pose");
+      return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     odom_ = *msg;
     has_odom_ = true;
@@ -202,6 +243,12 @@ private:
 
   void onScan(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
+    if (msg->header.frame_id != odom_frame_) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      has_scan_ = false;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "scan is not in configured odometry frame");
+      return;
+    }
     auto cloud = std::make_shared<open3d::geometry::PointCloud>();
     sensor_msgs::PointCloud2ConstIterator<float> it_x(*msg, "x");
     sensor_msgs::PointCloud2ConstIterator<float> it_y(*msg, "y");
@@ -221,6 +268,42 @@ private:
     scan_ = cloud;
     has_scan_ = true;
     scan_received_at_ = now();
+    scan_stamp_ = rclcpp::Time(msg->header.stamp, get_clock()->get_clock_type());
+  }
+
+  void onImu(const sensor_msgs::msg::Imu::SharedPtr msg)
+  {
+    if (!gravity_alignment_) {return;}
+    const Eigen::Vector3d accel(msg->linear_acceleration.x,
+      msg->linear_acceleration.y, msg->linear_acceleration.z);
+    const Eigen::Vector3d gyro(msg->angular_velocity.x,
+      msg->angular_velocity.y, msg->angular_velocity.z);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (up_odom_ || !has_odom_) {return;}
+    const auto pose = poseToMatrix(odom_.pose.pose);
+    up_odom_ = gravity_initializer_.add(accel, gyro, pose.block<3, 3>(0, 0),
+      (now() - odom_received_at_).seconds());
+    if (!up_odom_) {return;}
+    RCLCPP_INFO(get_logger(), "gravity initialized in %s: up=[%.4f %.4f %.4f]",
+      odom_frame_.c_str(), up_odom_->x(), up_odom_->y(), up_odom_->z());
+  }
+
+  void onInitialPose(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg)
+  {
+    if (msg->header.frame_id != map_frame_) {
+      RCLCPP_WARN(get_logger(), "initial pose must be in map frame");
+      return;
+    }
+    const auto requested = poseToMatrix(msg->pose.pose);
+    if (!requested.allFinite()) {return;}
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_pose_ = requested;
+    ++initial_request_generation_;
+    // Do not mutate the timer's ICP/filter state from the sensor worker.
+    std_msgs::msg::String status;
+    status.data = "{\"accepted\":false,\"algorithm\":\"gravity_initialized_icp_v2\","
+      "\"reason\":\"已接收新初值，等待重新定位\"}";
+    status_pub_->publish(status);
   }
 
   // --------------------------------------------------------------- utilities
@@ -229,6 +312,9 @@ private:
     Eigen::Matrix4d out = Eigen::Matrix4d::Identity();
     Eigen::Quaterniond q(
       pose.orientation.w, pose.orientation.x, pose.orientation.y, pose.orientation.z);
+    if (!q.coeffs().allFinite() || q.norm() < 1e-8) {
+      return Eigen::Matrix4d::Constant(std::numeric_limits<double>::quiet_NaN());
+    }
     q.normalize();
     out.block<3, 3>(0, 0) = q.toRotationMatrix();
     out(0, 3) = pose.position.x;
@@ -244,35 +330,46 @@ private:
     return std::acos(c) * 180.0 / M_PI;
   }
 
-  Eigen::Matrix4d initialGuess() const
+  Eigen::Matrix4d initialGuess(const Eigen::Matrix4d & odom_body) const
   {
-    // Same convention as the previous Python node: map -> odom.
-    if (!std::isnan(init_pose_[0])) {
-      Eigen::Matrix4d m = Eigen::Matrix4d::Identity();
-      const double roll = init_pose_[3] * M_PI / 180.0;
-      const double pitch = init_pose_[4] * M_PI / 180.0;
-      const double yaw = init_pose_[5] * M_PI / 180.0;
-      m.block<3, 3>(0, 0) =
-        (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
-        Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
-        Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
-      m(0, 3) = init_pose_[0];
-      m(1, 3) = init_pose_[1];
-      m(2, 3) = init_pose_[2];
-      return m;
-    }
-    return Eigen::Matrix4d::Identity();
+    // Web/ROS poses are radians and describe the current IMU/body position and
+    // horizontal heading in map, NOT a map<-camera_init transform.
+    const auto desired = requested_pose_.value_or(poseFromRpy(
+      init_pose_[0], init_pose_[1], init_pose_[2], init_pose_[3], init_pose_[4], init_pose_[5]));
+    return initialMapToOdom(desired, odom_body,
+      gravity_alignment_ ? up_odom_ : std::nullopt);
   }
 
   // -------------------------------------------------------------- main loop
   void localizeOnce()
   {
+#ifdef _OPENMP
+    // OpenMP settings are thread-local; also apply them on the executor worker.
+    omp_set_num_threads(omp_threads_);
+#endif
+    const auto compute_started = std::chrono::steady_clock::now();
     PointCloudPtr scan;
     nav_msgs::msg::Odometry odom;
     rclcpp::Time scan_stamp;
+    uint64_t request_generation;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      request_generation = initial_request_generation_;
+      if (pending_pose_) {
+        requested_pose_ = pending_pose_;
+        pending_pose_.reset();
+        initialized_ = false;
+        guess_ready_ = false;
+        kf_ready_ = false;
+        init_hits_ = 0;
+        last_init_candidate_.reset();
+        preview_transform_.reset();
+        last_compute_ms_ = 0.0;
+        last_processed_stamp_ns_ = -1;
+      }
       if (!has_odom_ || !has_scan_ || !scan_ || scan_->IsEmpty()) {
+        init_hits_ = 0;
+        last_init_candidate_.reset();
         // Name the missing input so a QoS / topic mismatch is obvious from the
         // log instead of showing a generic "waiting" message forever.
         std::string missing;
@@ -286,10 +383,10 @@ private:
       // would be a bogus low fitness and would be misreported as "lost".
       const double scan_age = (now() - scan_received_at_).seconds();
       const double odom_age = (now() - odom_received_at_).seconds();
-      // While a slow ICP pass is running, the last scan naturally ages; only
-      // treat it as stale when we were idle long enough to expect a new frame.
-      const double idle = (now() - last_icp_finished_).seconds();
-      if (idle > stale_timeout_ && (scan_age > stale_timeout_ || odom_age > stale_timeout_)) {
+      // Input freshness is required even when the previous ICP pass was slow.
+      if (scan_age > stale_timeout_ || odom_age > stale_timeout_) {
+        init_hits_ = 0;
+        last_init_candidate_.reset();
         publishStatus(false, 0.0, 0.0,
           "点云/里程计停滞 " + std::to_string(std::max(scan_age, odom_age)).substr(0, 4) +
           "s（跳过本轮 ICP，保持上次位姿）");
@@ -297,17 +394,31 @@ private:
       }
       scan = scan_;
       odom = odom_;
-      scan_stamp = scan_received_at_;
+      scan_stamp = scan_stamp_;
+      if (gravity_alignment_ && !up_odom_) {
+        publishStatus(false, 0.0, 0.0, "等待静止 IMU 重力初始化，请保持机器人静止");
+        return;
+      }
+      if (scan_stamp.nanoseconds() == last_processed_stamp_ns_) {return;}
+      last_processed_stamp_ns_ = scan_stamp.nanoseconds();
     }
 
-    // Odometry pose in the odom frame (base_link -> odom).
+    // Current IMU/body pose in camera_init (T_camera_init_body).
     const Eigen::Matrix4d T_base_odom = poseToMatrix(odom.pose.pose);
 
     // Current guess for map -> odom.
-    Eigen::Matrix4d T_map_odom = T_map_odom_;
-    if (!initialized_) {
-      T_map_odom = initialGuess();
+    if (!guess_ready_) {
+      try {
+        T_map_odom_ = initialGuess(T_base_odom);
+        preview_transform_ = T_map_odom_;
+        guess_ready_ = true;
+        publishStatus(false, 0.0, 0.0, "重力初值已生成，正在配准；扫描仅供预览");
+      } catch (const std::exception & exc) {
+        publishStatus(false, 0.0, 0.0, exc.what());
+        return;
+      }
     }
+    const Eigen::Matrix4d T_map_odom = T_map_odom_;
 
     // Target: map cropped around the current estimated position.
     const Eigen::Vector3d guess_pos = (T_map_odom * T_base_odom).block<3, 1>(0, 3);
@@ -325,6 +436,8 @@ private:
     }
 
     if (target->points_.size() < 100 || source->points_.size() < 100) {
+      init_hits_ = 0;
+      last_init_candidate_.reset();
       publishStatus(false, 0.0, 0.0, "有效点数不足");
       return;
     }
@@ -339,30 +452,79 @@ private:
     // and only converges by accident when the two frames nearly coincide.
     const Eigen::Matrix4d icp = registrationMultiScaleIcp(
       source, target, voxel_size_, 1, {1.0, 4.0, 6.0}, T_map_odom);
-    const Eigen::Matrix4d refined = icp * T_map_odom;
+    // registrationMultiScaleIcp already returns the full map<-odom transform.
+    const Eigen::Matrix4d refined = icp;
 
     // Score against the dense crop so the number is comparable across scales.
     const auto eval = registrationEvaluate(source, target, voxel_size_, refined);
     const double fitness = eval.fitness_;
     const double rmse = eval.inlier_rmse_;
+    last_compute_ms_ = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - compute_started).count();
+    last_scan_age_ = (now() - scan_stamp).seconds();
+    if (refined.allFinite() && fitness > 0.2 && std::isfinite(rmse) && rmse < 0.6) {
+      preview_transform_ = refined;
+    }
 
     const Eigen::Matrix4d delta = refined * T_map_odom.inverse();
-    const double trans_jump = delta.block<3, 1>(0, 3).norm();
+    const Eigen::Vector3d corrected_position = (refined * T_base_odom).block<3, 1>(0, 3);
+    const double trans_jump = (corrected_position - guess_pos).norm();
     const double angle_jump = rotationAngleDeg(delta);
 
-    last_icp_finished_ = now();
+    // A long computation must not turn an outdated scan into a fresh permit.
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (request_generation != initial_request_generation_) {
+        publishStatus(false, 0.0, 0.0, "收到新初值，丢弃旧配准结果");
+        return;
+      }
+      if ((now() - scan_stamp).seconds() > stale_timeout_ ||
+        (now() - scan_received_at_).seconds() > stale_timeout_ ||
+        (now() - odom_received_at_).seconds() > stale_timeout_)
+      {
+        init_hits_ = 0;
+        last_init_candidate_.reset();
+        publishStatus(false, fitness, rmse, "配准结果已过期，请检查计算负载或输入时效");
+        return;
+      }
+    }
     const double threshold = initialized_ ? threshold_regular_ : threshold_init_;
     // A value <= 0 disables that clamp, matching the reference Python node which
     // only checked fitness. Useful while the initial guess is still rough: ICP
     // is often able to walk several metres to the right spot, and a tight clamp
     // rejects exactly the cases that would have converged.
-    const bool trans_ok =
-      max_correction_translation_ <= 0.0 || trans_jump <= max_correction_translation_;
-    const bool angle_ok =
-      max_correction_angle_deg_ <= 0.0 || angle_jump <= max_correction_angle_deg_;
-    const bool ok = std::isfinite(refined.sum()) && fitness > threshold && trans_ok && angle_ok;
+    const double translation_limit = initialized_ ? max_correction_translation_ : max_init_translation_;
+    const double angle_limit = initialized_ ? max_correction_angle_deg_ : max_init_angle_deg_;
+    const bool trans_ok = translation_limit <= 0.0 || trans_jump <= translation_limit;
+    const bool angle_ok = angle_limit <= 0.0 || angle_jump <= angle_limit;
+    const bool rmse_ok = std::isfinite(rmse) && rmse <= max_inlier_rmse_;
+    const bool ok = refined.allFinite() && std::isfinite(fitness) && fitness > threshold &&
+      trans_ok && angle_ok && rmse_ok;
+
+    if (ok && !initialized_) {
+      if (last_init_candidate_) {
+        const Eigen::Matrix4d change = refined * last_init_candidate_->inverse();
+        const Eigen::Vector3d previous_position = (*last_init_candidate_ * T_base_odom).block<3, 1>(0, 3);
+        if ((corrected_position - previous_position).norm() > 0.2 || rotationAngleDeg(change) > 3.0) {
+          init_hits_ = 0;
+        }
+      }
+      last_init_candidate_ = refined;
+      ++init_hits_;
+      if (init_hits_ < init_confirmations_) {
+        publishStatus(false, fitness, rmse, "重定位候选验证中 " +
+          std::to_string(init_hits_) + "/" + std::to_string(init_confirmations_));
+        return;
+      }
+    } else if (!ok) {
+      init_hits_ = 0;
+      last_init_candidate_.reset();
+    }
 
     if (ok) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (request_generation != initial_request_generation_) {return;}
+      // Commit atomically with respect to a new /initialpose request.
       // Smooth the translation with a 1-D Kalman filter per axis.
       Eigen::Matrix4d smoothed = refined;
       if (!kf_x_.empty() && kf_x_.size() >= 2) {
@@ -380,7 +542,7 @@ private:
       T_map_odom_ = smoothed;
       initialized_ = true;
       publishTransform(smoothed, scan_stamp, odom.header.frame_id);
-      publishStatus(true, fitness, rmse, "原始密度验证通过", &smoothed);
+      publishStatus(true, fitness, rmse, "多尺度配准与误差验证通过", &smoothed, threshold);
       RCLCPP_INFO(
         get_logger(), "ICP ok: fitness=%.3f rmse=%.3f jump=%.2fm/%.1fdeg",
         fitness, rmse, trans_jump, angle_jump);
@@ -392,10 +554,12 @@ private:
           " <= " + std::to_string(threshold).substr(0, 4);
       } else if (!trans_ok) {
         why += "修正平移 " + std::to_string(trans_jump).substr(0, 4) + "m > " +
-          std::to_string(max_correction_translation_).substr(0, 4) + "m（初值偏离较大？）";
+          std::to_string(translation_limit).substr(0, 4) + "m（初值偏离较大？）";
       } else if (!angle_ok) {
         why += "修正旋转 " + std::to_string(angle_jump).substr(0, 4) + "deg > " +
-          std::to_string(max_correction_angle_deg_).substr(0, 4) + "deg（朝向初值偏差？）";
+          std::to_string(angle_limit).substr(0, 4) + "deg（朝向初值偏差？）";
+      } else if (!rmse_ok) {
+        why += "配准误差过大或无效";
       } else {
         why += "位姿非有限值";
       }
@@ -452,7 +616,7 @@ private:
 
   void publishStatus(
     bool accepted, double fitness, double rmse, const std::string & reason,
-    const Eigen::Matrix4d * transform = nullptr)
+    const Eigen::Matrix4d * transform = nullptr, double evaluated_threshold = -1.0)
   {
     geometry_msgs::msg::PoseStamped pose;
     pose.header.stamp = now();
@@ -460,25 +624,38 @@ private:
 
     std::string json = "{\"accepted\":";
     json += accepted ? "true" : "false";
+    json += ",\"algorithm\":\"gravity_initialized_icp_v2\"";
+    json += ",\"pipeline_revision\":\"cached_map_release_v3\"";
+    json += std::string(",\"gravity_ready\":") + (!gravity_alignment_ || up_odom_ ? "true" : "false");
+    if (up_odom_) {
+      json += ",\"gravity_up_odom\":[" + std::to_string(up_odom_->x()) + "," +
+        std::to_string(up_odom_->y()) + "," + std::to_string(up_odom_->z()) + "]";
+    }
     json += ",\"fitness\":" + std::to_string(fitness);
     json += ",\"rmse\":" + std::to_string(rmse);
+    json += ",\"compute_ms\":" + std::to_string(last_compute_ms_);
+    json += ",\"scan_age\":" + std::to_string(last_scan_age_);
     json += ",\"threshold\":" + std::to_string(
-      initialized_ ? threshold_regular_ : threshold_init_);
+      evaluated_threshold >= 0.0 ? evaluated_threshold :
+      (initialized_ ? threshold_regular_ : threshold_init_));
     json += ",\"stamp\":" + std::to_string(now().seconds());
     json += ",\"reason\":\"" + reason + "\"";
-    if (transform) {
-      json += ",\"transform\":[";
-      for (int r = 0; r < 4; ++r) {
-        json += r ? "," : "";
-        json += "[";
-        for (int c = 0; c < 4; ++c) {
-          json += c ? "," : "";
-          json += std::to_string((*transform)(r, c));
+    const auto append_matrix = [&json](const std::string & key, const Eigen::Matrix4d & matrix) {
+        json += ",\"" + key + "\":[";
+        for (int r = 0; r < 4; ++r) {
+          json += r ? "," : "";
+          json += "[";
+          for (int c = 0; c < 4; ++c) {
+            json += c ? "," : "";
+            json += std::to_string(matrix(r, c));
+          }
+          json += "]";
         }
         json += "]";
-      }
-      json += "]";
-    }
+      };
+    if (transform) {append_matrix("transform", *transform);}
+    // Diagnostic only: never broadcast an unaccepted candidate as TF.
+    if (preview_transform_) {append_matrix("preview_transform", *preview_transform_);}
     json += "}";
 
     std_msgs::msg::String msg;
@@ -499,11 +676,16 @@ private:
   }
 
   // -------------------------------------------------------------- parameters
+  int omp_threads_ {2};
   std::string map_path_;
   std::string odom_topic_;
   std::string scan_topic_;
   std::string map_frame_;
   std::string odom_frame_;
+  std::string imu_topic_;
+  bool gravity_alignment_ {true};
+  int gravity_min_samples_ {50};
+  int init_confirmations_ {3};
 
   double voxel_size_ {0.3};
   int max_points_source_ {50000};
@@ -515,6 +697,9 @@ private:
   double threshold_regular_ {0.8};
   double max_correction_translation_ {0.6};
   double max_correction_angle_deg_ {12.0};
+  double max_init_translation_ {3.0};
+  double max_init_angle_deg_ {25.0};
+  double max_inlier_rmse_ {0.25};
   std::vector<double> init_pose_;
   std::vector<double> kf_x_, kf_y_, kf_z_;
 
@@ -529,7 +714,19 @@ private:
   bool has_scan_ {false};
   rclcpp::Time odom_received_at_;
   rclcpp::Time scan_received_at_;
-  rclcpp::Time last_icp_finished_;
+  rclcpp::Time scan_stamp_;
+  std::optional<Eigen::Vector3d> up_odom_;
+  GravityInitializer gravity_initializer_;
+  int64_t last_processed_stamp_ns_ {-1};
+  std::optional<Eigen::Matrix4d> preview_transform_;
+  double last_compute_ms_ {0.0};
+  double last_scan_age_ {0.0};
+  std::optional<Eigen::Matrix4d> requested_pose_;
+  std::optional<Eigen::Matrix4d> pending_pose_;
+  uint64_t initial_request_generation_ {0};
+  std::optional<Eigen::Matrix4d> last_init_candidate_;
+  int init_hits_ {0};
+  bool guess_ready_ {false};
 
   Eigen::Matrix4d T_map_odom_ {Eigen::Matrix4d::Identity()};
   bool initialized_ {false};
@@ -538,8 +735,11 @@ private:
   bool kf_ready_ {false};
 
   std::mutex mutex_;
+  rclcpp::CallbackGroup::SharedPtr sensor_group_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr scan_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_sub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
@@ -553,7 +753,10 @@ int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
   try {
-    rclcpp::spin(std::make_shared<open3d_loc::Open3dLocNode>());
+    auto node = std::make_shared<open3d_loc::Open3dLocNode>();
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+    executor.add_node(node);
+    executor.spin();
   } catch (const std::exception & ex) {
     RCLCPP_FATAL(rclcpp::get_logger("open3d_loc"), "startup failed: %s", ex.what());
     rclcpp::shutdown();

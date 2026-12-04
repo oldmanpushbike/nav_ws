@@ -129,6 +129,7 @@ class Task:
         self._active = False
         self._started_at: datetime | None = None
         self._last_error = ""
+        self.project = None
 
     # ── 状态 ──────────────────────────────────────────────
     @property
@@ -167,6 +168,7 @@ class Task:
     def start(self, **kwargs: Any) -> TaskResult:
         if self._active:
             return TaskResult.failure("任务已在进行中")
+        self.project = kwargs.get("project")
         try:
             result = self._start(**kwargs)
         except TaskError as exc:

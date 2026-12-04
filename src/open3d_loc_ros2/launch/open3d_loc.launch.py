@@ -3,7 +3,10 @@
 用法：
   ros2 launch open3d_loc open3d_loc.launch.py \
       map_path:=/path/to/bundle/localization.pcd \
-      initialpose:="[x, y, z, roll, pitch, yaw]"
+      init_x:=1.0 init_y:=2.0 init_yaw:=1.57079632679
+
+初值位置为 IMU/body 中心在 map 中的位置；朝向为弧度。
+默认使用 /livox/imu 静止重力估计，启动后请保持机器人静止。
 
 不启动 FAST-LIO 和雷达驱动，需另外启动（或由工作台统一拉起）。
 """
@@ -30,7 +33,7 @@ def generate_launch_description():
         DeclareLaunchArgument('voxel_size', default_value='0.3'),
         DeclareLaunchArgument('threshold_fitness_init', default_value='0.6'),
         DeclareLaunchArgument('threshold_fitness', default_value='0.8'),
-        # 初始位姿分量（map->camera_init）。机器人不在原点时请填写实际值。
+        # 当前 IMU/body 的地图位置与水平朝向（弧度）；不是 map<-camera_init。
         DeclareLaunchArgument('init_x', default_value='0.0'),
         DeclareLaunchArgument('init_y', default_value='0.0'),
         DeclareLaunchArgument('init_z', default_value='0.0'),

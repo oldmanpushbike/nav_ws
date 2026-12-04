@@ -78,11 +78,23 @@ def main(argv: list[str] | None = None) -> int:
         while not stop.is_set():
             stop.wait(1.0)
     finally:
+        # 先保留 ROS 通道请求停车及关闭托管任务，再销毁监测节点。
+        # 不能只退出 HTTP，把仍在输出命令的控制器留给系统收养。
+        api.lifecycle.server_closing = True
+        try:
+            if not api.mapping.active:
+                api.lifecycle.request_shutdown()
+                if api.lifecycle._thread is not None:
+                    api.lifecycle._thread.join()
+        except ValueError:
+            pass  # 建图启动/落盘中不能走普通导航关停，下面仍收敛已托管进程。
+        with api.lifecycle.command_lock:
+            api.context.publish_stop()
+            held = api.context.runtime.stop_all()
         server.stop()
         ros = getattr(api.context, "ros", None)
         if ros is not None:
             ros.stop()
-        held = api.context.runtime.stop_all()
         if held:
             print(f"端口未释放: {held}", flush=True)
         print("已关闭", flush=True)

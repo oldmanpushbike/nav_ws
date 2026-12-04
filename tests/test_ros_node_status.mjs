@@ -1,0 +1,21 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const source = fs.readFileSync(new URL('../web/workbench-next/app.js', import.meta.url), 'utf8');
+const method = source.slice(source.indexOf('  function renderServiceStatus('), source.indexOf('  function renderLogs('));
+const bar = { children: [], replaceChildren() { this.children = []; }, appendChild(child) { this.children.push(child); } };
+const context = vm.createContext({ $: () => bar, document: { createElement: () => ({}) } });
+vm.runInContext(method + '\n globalThis.render = renderServiceStatus;', context);
+context.render({ ros_nodes: ['/laser_mapping', '/robot/controller', '/robot/controller'],
+                 services: { rosbridge: 'listening:9090' }, processes: { livox: { returncode: null } } });
+assert.ok(bar.children.some((chip) => chip.textContent === '/laser_mapping ✓'));
+assert.ok(bar.children.some((chip) => chip.textContent === '/livox_lidar_publisher —'));
+assert.ok(bar.children.some((chip) => chip.textContent === '/robot/controller 重复 ×2'));
+assert.ok(!bar.children.some((chip) => /nav_web|kpanel|实时/.test(chip.textContent)));
+context.render({ ros_graph_error: 'disconnected' });
+assert.ok(bar.children.every((chip) => chip.textContent.endsWith('?') && !chip.className.includes('up')));
+context.render({ ros_running: true, processes: { livox: { returncode: null } } });
+assert.equal(bar.children.length, 1);
+assert.match(bar.children[0].textContent, /接口未更新/);
+assert.ok(!bar.children[0].textContent.includes('✓'));
+console.log('ROS node status: passed');

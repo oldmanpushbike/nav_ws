@@ -391,15 +391,13 @@ svg {
   display: flex;
   gap: 8px;
 }
+#end-navigation {
+  width: 100%;
+  margin-top: 12px;
+}
 .end-button {
   width: 65px;
   flex-shrink: 0;
-}
-.demo-note {
-  font-size: 10px;
-  color: #99999e;
-  text-align: center;
-  margin-top: 12px;
 }
 .more-settings {
   margin-top: auto;
@@ -1262,10 +1260,6 @@ dialog::backdrop {
   .secondary {
     min-height: 46px;
     font-size: 14px;
-  }
-  .demo-note {
-    font-size: 9px;
-    margin-top: 9px;
   }
   .scene-panel {
     padding-bottom: 0;

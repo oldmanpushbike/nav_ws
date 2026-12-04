@@ -81,13 +81,13 @@ const api = {
   finishMapping: (name) => action("finish", { name }),
 
   // ── 预处理 ────────────────────────────────────────────
-  process: (project, voxel, source) =>
+  process: (project, voxel = 0.05, source) =>
     action("process", { project, voxel, ...(source ? { source } : {}) }),
   proposeGround: (project, source) =>
     action("ground_propose", { project, ...(source ? { source } : {}) }),
   level: (project, candidate, source) =>
     action("level", { project, candidate, confirmed: true, ...(source ? { source } : {}) }),
-  package: (project, resolution, robotRadius) =>
+  package: (project, resolution = 0.3, robotRadius = 0.25) =>
     action("package", { project, resolution, robot_radius: robotRadius }),
 
   // ── 定位 ──────────────────────────────────────────────
@@ -111,9 +111,10 @@ const api = {
     action("start_nav", { project, controller_mode: controllerMode }),
   navGoal: (goal) => action("nav_goal", goal),
   navGoalPose: (project, poseId) => action("nav_goal", { project, pose_id: poseId }),
-  navExecute: () => action("nav_execute"),
+  navExecute: (token = {}) => action("nav_execute", token),
   navStop: () => action("nav_stop"),
   navClose: () => action("nav_close"),
+  shutdownNavigation: () => action("shutdown_navigation"),
   setSpeedLimit: (limit) => action("nav_speed_limit", { limit }),
 
   // ── 全局 ──────────────────────────────────────────────

@@ -7,6 +7,7 @@
  */
 import { MapView3D } from "./map3d.js";
 import workbenchApi from "./api.js";
+import { reconcileSession } from "./session.js";
 import { RosBridge } from "./rosbridge.js";
 import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
@@ -61,7 +62,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   const goals = {};
   const state = {
     scene: "nav",
+    synchronizing: true,
+    backendUnknown: false,
+    shuttingDown: false,
+    shutdownFailed: false,
+    sessionHasServices: false,
+    sessionLocksProject: false,
+    sessionFailed: false,
+    serverTransition: "",
+    runtimeSession: null,
     goal: "",
+    goalDraft: false,
     robot: { x: 0, y: 0, z: 0, yaw: 0 },
     route: [],
     distance: 0,
@@ -88,7 +99,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     maxAccumulated: 120000,
     frame: 0,
     last: 0,
-    view: "cloud",
+    view: "map",
     stage: 0,
     nameMode: "pose",
     mapName: "一层门厅",
@@ -166,12 +177,12 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     
     if (!projectCache.length) await refreshProjects();
     if (!projectCache.length) throw new Error("没有可用的地图项目");
-    const byName = projectCache.find((p) => p.name === state.projectName);
+    const byName = projectCache.find((p) => (p.folder || p.name) === state.projectName || p.name === state.projectName);
     if (byName) {
       if (!byName.nav_ready && state.scene === "nav") {
         throw new Error(`「${byName.name}」还没有完成打包，不能用于导航`);
       }
-      return byName.name;
+      return byName.folder || byName.name;
     }
     // 必须由用户显式选择，不替用户挑第一张图
     throw new Error("请先在「当前地图」里选择并加载一张地图");
@@ -239,8 +250,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 轮询 /api/status 直到条件满足或超时。 */
   async function waitFor(predicate, { timeout = 20000, interval = 400 } = {}) {
     const deadline = Date.now() + timeout;
+    const epoch = state.epoch;
     while (Date.now() < deadline) {
+      if (epoch !== state.epoch) throw new Error("当前操作已取消");
       const snapshot = await requireApi().status();
+      if (epoch !== state.epoch) throw new Error("当前操作已取消");
       if (predicate(snapshot)) return snapshot;
       await new Promise((r) => setTimeout(r, interval));
     }
@@ -277,7 +291,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         }
         return client.navGoal(data);
       case "nav_execute":
-        return client.navExecute();
+        return client.navExecute(data);
       case "nav_stop":
         return client.navStop();
       case "finish":
@@ -336,8 +350,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         const data = await api.request("/api/cloud");
         // 传感器停了之后后端仍会留着最后一帧，若照画会让人以为还在建图。
         // 建图/定位都没在跑时，收到数据也只清不画。
-        const active = state.backendMode === "mapping"
-          || state.backendMode === "localizing";
+        const active = state.scene === "map"
+          ? state.stage === 1 && !abortingMapping
+          : state.locStarted || state.backendMode === "mapping";
         if (!active) {
           if (state.lastScan) {
             state.lastScan = null;
@@ -385,7 +400,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
 
     renderScan();
-    updateWsIndicator(true);
+    // 点云新鲜度由遥测区显示，不修改 ROS 节点状态。
   }
 
   /**
@@ -396,48 +411,43 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
    */
   function applyLivePoseAndTrail(snapshot) {
     if (!view3d) return;
+    if ((state.scene === "map" && (state.stage !== 1 || abortingMapping)) ||
+        (state.scene === "nav" && !state.localized)) {
+      view3d.clearRobotPose();
+      view3d.setTrajectory([]);
+      return;
+    }
 
-    const odom = snapshot.odometry;
+    const odom = state.scene === "nav" ? snapshot.map_pose : snapshot.odometry;
     const active = state.backendMode === "mapping"
       || state.backendMode === "localizing";
 
     if (odom && odom.fresh) {
       state.livePose = { x: odom.x, y: odom.y, z: odom.z, yaw: odom.yaw };
-      view3d.setRobotPose(odom.x, odom.y, odom.z, odom.yaw);
-    } else if (!active) {
+      showRobot(odom.x, odom.y, odom.z, odom.yaw);
+    } else if (!active || state.scene === "nav") {
       // 建图/定位都结束了，机器人标记该跟着一起消失
       state.livePose = null;
       view3d.clearRobotPose();
     }
 
-    const trail = snapshot.trajectory || [];
+    const trail = (state.scene === "nav" ? snapshot.map_trajectory : snapshot.trajectory) || [];
     if (trail.length) view3d.setTrajectory(trail);
-    else if (!active) view3d.setTrajectory([]);
-  }
-
-  /** 状态栏上的实时数据指示灯。 */
-  function updateWsIndicator(hasData) {
-    const chip = $("#svc-rosbridge");
-    if (!chip) return;
-    chip.classList.toggle("up", hasData);
-    chip.classList.toggle("down", !hasData);
-    chip.textContent = `实时 ${hasData ? "✓" : "✗"}`;
+    else if (!active || state.scene === "nav") view3d.setTrajectory([]);
   }
 
   /**
    * 显示实时扫描：累积显示，照原工作台的做法。
    * 单帧只有几百点，直接覆盖画看起来像空的；累积起来才能看出走过的区域。
    */
-  function renderScan() {
+  function renderScan(append = true) {
     if (!view3d || !state.lastScan) return;
     const { positions } = state.lastScan;
 
-    const frame = state.mapToOdom
-      ? transformPoints(new Float32Array(positions), state.mapToOdom)
-      : new Float32Array(positions);
-
+    // 累积原始 camera_init 点，显示时统一应用最新定位变换。
+    // 否则每帧用不同变换累积，会出现无法消除的错层/倾斜残影。
     const acc = state.accumulatedScan;
-    acc.push(frame);
+    if (append) acc.push(new Float32Array(positions));
     let total = 0;
     for (const chunk of acc) total += chunk.length / 3;
 
@@ -452,7 +462,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       merged.set(chunk, offset);
       offset += chunk.length;
     }
-    view3d.setScanCloud({ positions: merged, count: total });
+    if (state.scene === "nav" && state.view !== "live") {
+      if (!state.mapToOdom) {
+        view3d.setScanCloud(null);
+        return;
+      }
+      transformPoints(merged, state.mapToOdom);
+    }
+    view3d.setScanCloud({ positions: merged, count: total,
+      unconfirmed: state.scene === "nav" && state.view === "map" && !state.scanTransformConfirmed });
+    view3d.setGroupVisible("scan", state.scene === "map" ? state.view === "live" :
+      inputChecked("#show-scan", true) && (state.view === "live" || state.view === "map"));
   }
 
   /** 清空累积扫描（换地图、重新建图时调用）。 */
@@ -485,58 +505,71 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   // ── 建图点云预览 ──────────────────────────────────────
-  const STAGE_ORDER = ["raw", "prepared", "leveled", "bundle"];
+  let previewGeneration = 0;
+  let previewController = null;
+  let previewStage = "raw";
+  let mappingGeneration = 0;
+  let abortingMapping = false;
+  let activeMappingRequest = null;
+  let activeMappingAction = "";
 
-  async function loadPreview() {
+  async function loadPreview(stage = previewStage) {
     if (!api || !view3d) return;
-    const stage = $("#preview-stage").value;
+    previewStage = stage;
+    const generation = ++previewGeneration;
+    if (previewController) previewController.abort();
+    const controller = new AbortController();
+    previewController = controller;
+    const timeout = setTimeout(() => controller.abort(), 45000);
+    const project = state.projectName;
     const info = $("#preview-info");
+    $("#preview-retry").hidden = true;
     info.className = "preview-info";
     info.textContent = "加载中…";
 
     try {
-      const project = await currentProject();
-      const parsed = await RosBridge.fetchPcd(
-        `/api/pcd?project=${encodeURIComponent(project)}&stage=${stage}`,
+      // 手机只接收抽稀预览，不下载数百 MB 原始 PCD；原图不变。
+      const files = {
+        raw: "01_raw/scans.pcd", prepared: "02_prepared/prepared.pcd",
+        leveled: "03_leveled/localization.pcd", bundle: "04_bundle/localization.pcd",
+      };
+      if (!files[stage]) throw new Error("未知预览阶段");
+      const data = await api.request(
+        `/api/preview?file=${encodeURIComponent(project + "/" + files[stage])}`,
+        { signal: controller.signal },
       );
+      const points = data.points || [];
+      const positions = new Float32Array(points.length * 3);
+      points.forEach((point, index) => positions.set(point, index * 3));
+      const parsed = { positions, count: points.length };
+      if (generation !== previewGeneration || project !== state.projectName) return;
       view3d.setStaticCloud(parsed);
+      view3d.clearCompareCloud();
+      setView("map");
+      setMapEmpty(false);
       view3d.resetView();
 
-      let text = `${stage} · ${parsed.count.toLocaleString()} 点`;
-
-      // 对比：加载上一阶段叠在一起看
-      if ($("#preview-compare").checked) {
-        const index = STAGE_ORDER.indexOf(stage);
-        if (index > 0) {
-          const previous = STAGE_ORDER[index - 1];
-          try {
-            const before = await RosBridge.fetchPcd(
-              `/api/pcd?project=${encodeURIComponent(project)}&stage=${previous}`,
-            );
-            view3d.setCompareCloud(before);
-            const delta = parsed.count - before.count;
-            const sign = delta >= 0 ? "+" : "";
-            text += `　对比 ${previous} ${before.count.toLocaleString()} 点` +
-                    `（${sign}${delta.toLocaleString()}）`;
-          } catch (error) {
-            text += `　对比 ${previous} 不可用`;
-          }
-        } else {
-          text += "　已是最早阶段，无法对比";
-        }
-      } else {
-        view3d.clearCompareCloud();
-      }
+      let text = `${project} · ${stage} · 预览 ${parsed.count.toLocaleString()} / 全图 ${Number(data.count).toLocaleString()} 点`;
 
       info.textContent = text;
+      if (stage === "bundle") await loadLayers();
+      updateView();
     } catch (error) {
+      if (generation !== previewGeneration) return;
       info.className = "preview-info warn";
-      info.textContent = error.message;
+      info.textContent = "文件已保留，预览加载失败：" +
+        (error.name === "AbortError" ? "加载超时，请重试" : error.message);
+      $("#preview-retry").hidden = false;
+    } finally {
+      clearTimeout(timeout);
+      if (previewController === controller) previewController = null;
     }
   }
 
   // ── 建图入口：新建 / 处理已有 ─────────────────────────
   let mappingMode = "new";
+  let mappingProjectName = "";
+  let navigationProjectName = "";
 
   function renderMappingProjects() {
     const select = $("#mapping-project");
@@ -556,12 +589,14 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         leveled: "已找平",
         bundle: "已完成",
       }[project.stage] || project.stage;
-      select.append(new Option(`${project.name} · ${stageText}`, project.name));
+      select.append(new Option(`${project.name} · ${stageText}`, project.folder || project.name));
     });
-    if (current && usable.some((p) => p.name === current)) select.value = current;
+    if (current && usable.some((p) => (p.folder || p.name) === current)) select.value = current;
   }
 
   function setMappingMode(mode) {
+    if (state.busy || state.stage === 1 || state.stage === 2) return;
+    clearMappingTraces();
     mappingMode = mode;
     $$("[data-mapmode]").forEach((b) => {
       b.classList.toggle("selected", b.dataset.mapmode === mode);
@@ -569,37 +604,65 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const row = $("#mapping-project-row");
     if (row) row.hidden = mode !== "continue";
 
-    // 切到「处理已有」时，把阶段对齐到所选项目
-    if (mode === "continue") {
-      renderMappingProjects();
-      const name = $("#mapping-project").value;
-      if (name) adoptProjectStage(name);
-    } else {
-      state.stage = 0;
-      state.mappingFile = "";
-      $("#mapping-name").textContent = "新建地图";
-    }
+    resetMappingSelection();
+    if (mode === "continue") renderMappingProjects();
     updateMapping();
   }
 
   /** 按项目已有阶段跳到对应步骤，避免重复处理。 */
-  function adoptProjectStage(name) {
-    const project = projectCache.find((p) => p.name === name);
+  async function adoptProjectStage(name) {
+    const project = projectCache.find((p) => (p.folder || p.name) === name);
     if (!project) return;
-    state.projectName = project.name;
+    clearMappingTraces();
+    state.projectName = project.folder || project.name;
     $("#mapping-name").textContent = project.name;
     // raw=0 已录制待预处理 → 3；prepared=4；leveled=6；bundle=7
     state.stage = { raw: 3, prepared: 4, leveled: 6, bundle: 7 }[project.stage] ?? 0;
     state.mappingFile = project.pcd || "";
     updateMapping();
+    void loadPreview(project.stage);
+  }
+
+  function resetMappingSelection() {
+    clearMappingTraces();
+    state.stage = 0;
+    state.projectName = "";
+    mappingProjectName = "";
+    state.mappingFile = "";
+    state.candidateReady = false;
+    groundCandidates = [];
+    $("#ground-confirm").checked = false;
+    $("#mapping-name").textContent = mappingMode === "continue" ? "尚未加载项目" : "新建地图";
   }
 
   $$("[data-mapmode]").forEach((button) => {
     button.onclick = () => setMappingMode(button.dataset.mapmode);
   });
   $("#mapping-project").onchange = () => {
-    adoptProjectStage($("#mapping-project").value);
-    if ($("#preview-info").textContent !== "尚未加载") loadPreview();
+    if (state.busy || abortingMapping) return;
+    resetMappingSelection();
+    updateMapping();
+  };
+  $("#mapping-project-load").onclick = async () => {
+    if (state.busy || abortingMapping || mappingMode !== "continue") return;
+    const name = $("#mapping-project").value;
+    if (!name) return toast("请先选择项目");
+    state.busy = true;
+    ++mappingGeneration;
+    resetMappingSelection();
+    updateMapping();
+    try {
+      await refreshProjects();
+      if (!projectCache.some((p) => (p.folder || p.name) === name)) {
+        throw new Error("项目不存在，请重新选择");
+      }
+      await adoptProjectStage(name);
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      state.busy = false;
+      updateMapping();
+    }
   };
 
   // ── 地面候选高亮 ──────────────────────────────────────
@@ -609,7 +672,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function showGroundCandidate() {
     if (!view3d) return;
     const index = Number($("#ground-candidate").value);
-    const candidate = groundCandidates[index];
+    const candidate = groundCandidates.find((item) => Number(item.index) === index);
     if (!candidate || !candidate.points) {
       view3d.setGroundCandidate(null);
       return;
@@ -624,11 +687,15 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
   }
 
-  $("#ground-candidate").onchange = showGroundCandidate;
+  $("#ground-candidate").onchange = () => {
+    $("#ground-confirm").checked = false;
+    showGroundCandidate();
+    updateMapping();
+  };
 
   // ── keep / discard ────────────────────────────────────
   $("#keep-map").onclick = async () => {
-    if (!api) return;
+    if (!api || state.busy || abortingMapping || state.stage !== 2) return;
     // 保存时才让用户命名：此时已经录完，能对着点云判断该叫什么
     const name = window.prompt("给这张地图起个名字", "一层门厅");
     if (!name || !name.trim()) return;
@@ -648,8 +715,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       }
       // 保存后进入预处理，接着把点云变成可导航的地图
       state.stage = 3;
-      // 清掉本轮建图的实时痕迹：点云、轨迹、视角都回归干净状态
-      clearMappingTraces();
+      void loadPreview("raw");
+      await refreshProjects();
       toast(`已保存为「${name.trim()}」`);
       setStatus("点云已保存，下一步：预处理");
     } catch (error) {
@@ -660,13 +727,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
   };
 
-  $("#preview-load").onclick = loadPreview;
-  $("#preview-stage").onchange = () => {
-    if ($("#preview-info").textContent !== "尚未加载") loadPreview();
-  };
-  $("#preview-compare").onchange = () => {
-    if ($("#preview-info").textContent !== "尚未加载") loadPreview();
-  };
+  $("#preview-retry").onclick = () => loadPreview();
 
   // ── 规划层 ────────────────────────────────────────────
   const LAYER_IDS = ["traversable", "preblocked", "risk", "occupied"];
@@ -676,9 +737,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   /** 读取项目规划层。打包后才存在，失败不报错，只是没有可叠加的层。 */
   async function loadLayers() {
     if (!api || !view3d) return;
+    const generation = previewGeneration;
     try {
       const project = await currentProject();
       const data = await api.layers(project);
+      if (generation !== previewGeneration) return;
       layersCache = data.layers || {};
       layersResolution = Number((data.metadata || {}).resolution) || 0.3;
       applyLayers();
@@ -721,18 +784,22 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       setMapEmpty(true);
       return;
     }
+    const generation = ++previewGeneration;
+    const selected = state.projectName;
+    const scene = state.scene;
     try {
       const project = await currentProject();
       const parsed = await RosBridge.fetchPcd(
         `/api/map.pcd?project=${encodeURIComponent(project)}`,
       );
+      if (generation !== previewGeneration || selected !== state.projectName || scene !== state.scene) return;
       view3d.setStaticCloud(parsed);
       view3d.resetView();
       setMapEmpty(false);
       await loadLayers();
       toast(`已加载地图：${parsed.count.toLocaleString()} 点`);
     } catch (error) {
-      toast("加载地图失败：" + error.message);
+      if (generation === previewGeneration) toast("加载地图失败：" + error.message);
     }
   }
 
@@ -763,6 +830,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
     state.goalPoint = { x: point.x, y: point.y, z: 0 };
     state.goal = "picked";
+    state.goalDraft = true;
+    state.pathReady = false;
     goals.picked = { name: "地图选点", ...state.goalPoint };
     $("#goal-x").value = point.x.toFixed(2);
     $("#goal-y").value = point.y.toFixed(2);
@@ -805,9 +874,14 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (state.locStarted) intent("stop_localization");
     state.locStarted = false;
     state.localized = false;
-    state.localized = false;
+    state.mapToOdom = null;
+    resetScanAccumulation();
     state.prepared = false;
     state.pathReady = false;
+    state.goal = "";
+    state.goalDraft = false;
+    state.goalPoint = null;
+    delete goals.picked;
     state.busy = false;
     state.operation = "";
     state.phase = "idle";
@@ -815,6 +889,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     renderNav();
   }
   async function prepareLocalization() {
+    const epoch = state.epoch;
     state.busy = true;
     state.operation = "nav";
     renderNav();
@@ -837,7 +912,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         manualPose = {
           x: pickedStartPose.x,
           y: pickedStartPose.y,
-          z: 0,
+          // 点击的是地面，IMU/body 高度由后端按地面 + 安装高度补齐。
           yaw: Number(pickedStartPose.yawRad || 0),
         };
       }
@@ -851,14 +926,18 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         },
         poseId ? "从固定点位启动定位…" : "按指定位置启动定位…",
       );
+      if (epoch !== state.epoch) return;
       state.locStarted = true;
+      renderNav();
       // 必须等后端报告定位有效，不能只看请求成功
       await waitFor(
         (s) => (s.localization && s.localization.accepted) || s.mode === "idle",
         { timeout: 30000 },
       );
+      if (epoch !== state.epoch) return;
       // 定位算法给出 accepted 就算通过，不再要求人工勾选核对
       const finalStatus = await api.status();
+      if (epoch !== state.epoch) return;
       state.localized = Boolean(
         finalStatus.localization && finalStatus.localization.accepted,
       );
@@ -868,17 +947,53 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         setStatus("定位尚未通过，请检查初值或换个位置");
       }
     } catch (error) {
-      clearPreparation();
+      if (epoch !== state.epoch) return;
+      state.localized = false;
       toast(error.message);
-      setStatus("定位准备未完成，请重试");
+      setStatus(state.locStarted ? "定位仍在运行但尚未通过，请查看原因或关闭定位" : "定位启动未完成，请重试");
     } finally {
+      if (epoch !== state.epoch) return;
       state.busy = false;
       state.operation = "";
       renderNav();
     }
   }
+  function selectedGoalPayload() {
+    if (!state.goal) throw new Error("请先选择目的地点位，或在地图上选点");
+    if (state.goal === "picked") {
+      const point = state.goalPoint;
+      if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+        throw new Error("地图目标点无效，请重新选点");
+      }
+      const goal = mapPose(point);
+      if (![goal.x, goal.y, goal.z, goal.yaw].every(Number.isFinite)) {
+        throw new Error("目标坐标无效，请重新选点");
+      }
+      return goal;
+    }
+    if (!poseCache.some((pose) => pose.id === state.goal)) {
+      throw new Error("目的地点位不属于当前地图，请重新选择");
+    }
+    return { pose_id: state.goal };
+  }
+
+  function hasSelectedGoal() {
+    try { selectedGoalPayload(); return true; }
+    catch { return false; }
+  }
+
   async function planGoal() {
     if (!state.prepared || state.stopped || state.busy) return;
+    let goal;
+    try { goal = selectedGoalPayload(); }
+    catch (error) {
+      state.pathReady = false;
+      renderNav();
+      toast(error.message);
+      setStatus(error.message);
+      return;
+    }
+    const epoch = state.epoch;
     state.pathReady = false;
     state.busy = true;
     state.operation = "nav";
@@ -886,23 +1001,24 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     renderNav();
     try {
       // 点位直接传 id，让后端用点位里存的坐标；地图选点才传坐标
-      const goal = state.goal === "picked"
-        ? mapPose(goals.picked)
-        : { pose_id: state.goal };
       await call("nav_goal", goal, "正在规划路径…");
+      if (epoch !== state.epoch) return;
       // 路径就绪由后端判断：定位有效 + 路径新鲜
-      await waitFor((s) => s.readiness && s.readiness.path_points >= 2,
+      await waitFor((s) => s.readiness && s.readiness.ready,
                     { timeout: 30000 });
+      if (epoch !== state.epoch) return;
       // 路径由 rosbridge 的 /planned_path 推送到 3D 视图，
       // 这里只等状态确认，不再本地画线。
       state.progress = 0;
       state.pathReady = true;
       setStatus("路径已就绪，请确认后执行");
     } catch (error) {
+      if (epoch !== state.epoch) return;
       state.pathReady = false;
       toast(error.message);
       setStatus("未取得路径，请重试");
     } finally {
+      if (epoch !== state.epoch) return;
       state.busy = false;
       state.operation = "";
       renderNav();
@@ -912,34 +1028,39 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     $("#confirm-dialog").close();
     if (state.stopped || state.busy || !state.localized || !state.pathReady)
       return;
+    const epoch = state.epoch;
     state.busy = true;
     state.operation = "nav";
     renderNav();
     try {
-      await call("nav_execute", {}, "执行请求已提交，等待控制器…");
-      await call(null, {}, "等待控制器反馈运行状态…", "GET", "/api/status");
-      state.running = true;
-      state.last = 0;
-      state.phase = "running";
-      setStatus("正在前往目的地");
-      state.frame = requestAnimationFrame(tick);
+      await call("nav_execute", state.executionToken || {}, "执行请求已提交，等待控制器…");
+      const snapshot = await call(null, {}, "等待控制器反馈运行状态…", "GET", "/api/status");
+      if (epoch !== state.epoch) return;
+      applyRuntimeSnapshot(snapshot);
+      setStatus("执行请求已提交，运行状态以后端控制反馈为准");
     } catch (error) {
+      if (epoch !== state.epoch) return;
       state.pathReady = false;
       toast(error.message);
       setStatus("执行未确认，请重新规划");
     } finally {
+      if (epoch !== state.epoch) return;
       state.busy = false;
       state.operation = "";
       renderNav();
     }
   }
-  function stopNavigation(reached = false) {
-    if (!reached) intent("nav_stop");
+  async function stopNavigation(reached = false) {
+    if (!reached) {
+      try { await requireApi().navStop(); }
+      catch (error) { toast("停车请求失败：" + error.message); return; }
+    }
     stopAnimation();
     state.pathReady = false;
     state.phase = reached ? "arrived" : "idle";
-    setStatus(reached ? "已到达" : "已请求停止，需重新规划");
+    setStatus(reached ? "已到达" : "停车请求已发送，等待反馈；需重新规划");
     renderNav();
+    await pollStatus();
   }
   // ── 缺失函数恢复（3D 版本）────────────────────────────
   /** 停止本地动画。真实运动由控制器负责，这里只是界面动画。 */
@@ -1032,7 +1153,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const navigate = $("#navigate");
     if (navigate) {
       // 按流程给出当前该做什么，避免用户不知道下一步点哪
-      navigate.textContent = state.running
+      navigate.textContent = state.synchronizing ? "正在同步后端…"
+        : state.shuttingDown ? "正在结束导航…"
+        : state.backendUnknown ? "后端状态未知"
+        : state.sessionFailed ? "服务异常，请结束后重试"
+        : state.running
         ? "停止导航"
         : state.phase === "arrived"
           ? "已到达"
@@ -1040,23 +1165,44 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
             ? "准备定位"
             : !state.prepared
               ? "开始导航"
-              : !state.pathReady
+              : !hasSelectedGoal()
+                ? "请先选择目的地"
+                : !state.pathReady
                 ? "规划路径"
                 : "开始行走";
-      navigate.disabled = state.stopped || state.busy || state.phase === "arrived";
+      navigate.disabled = state.stopped || state.busy || state.synchronizing || state.backendUnknown ||
+        state.shuttingDown || state.shutdownFailed || state.sessionFailed || Boolean(state.serverTransition) || state.phase === "arrived" ||
+        (state.localized && state.prepared && !state.running && !hasSelectedGoal());
     }
 
     // 目的地只在导航栈起来后才可选；规划出路径后要先能重选
-    const goalBlocked = !state.prepared || state.running;
+    const goalBlocked = !state.prepared || state.running || state.synchronizing || state.backendUnknown ||
+      state.shuttingDown || state.shutdownFailed;
     const pickGoal = $("#pick-goal");
     if (pickGoal) pickGoal.disabled = goalBlocked;
 
     const endButton = $("#end-navigation");
     if (endButton) {
-      endButton.hidden = !state.localized || state.running || state.busy;
-      endButton.textContent = "结束定位";
+      endButton.hidden = !(state.sessionHasServices || state.prepared || state.locStarted ||
+        state.shuttingDown || state.shutdownFailed || state.backendUnknown);
+      endButton.disabled = state.shuttingDown;
+      endButton.textContent = state.shuttingDown ? "正在结束导航…" :
+        state.shutdownFailed ? "重试结束导航" : "结束导航 · 关闭托管服务";
     }
 
+    const sessionNote = $("#navigation-session-status");
+    if (sessionNote) {
+      const shutdown = state.runtimeSession?.shutdown;
+      sessionNote.textContent = state.backendUnknown ? "后端状态未知，禁止执行；结束请求失败不代表机器人已停车。"
+        : state.synchronizing ? "正在恢复后台会话，不会自动重发目标或执行指令。"
+        : state.shuttingDown ? "正在关闭：" + (shutdown?.step || "请求处理中")
+        : state.shutdownFailed ? "关停未完成：" + [...(shutdown?.remaining || []), ...(shutdown?.errors || [])].join("；")
+        : shutdown?.state === "completed" ? "托管服务已关闭。" + (shutdown.warnings || []).join("；")
+        : state.sessionFailed ? "任务进程已异常退出，请结束导航清理残留后重试。"
+        : state.serverTransition ? "后台正在执行：" + state.serverTransition
+        : state.runtimeSession?.navigation?.execution_state === "unknown" ? "控制器状态未知，执行已禁用；可请求停止或结束导航。"
+        : state.prepared ? "导航栈已运行；界面刷新不会关闭节点，也不会自动执行运动。" : "";
+    }
     const places = $("#places");
     if (places) {
       places.querySelectorAll("[data-goal]").forEach((button) => {
@@ -1072,7 +1218,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
 
   $("#navigate").onclick = async () => {
-    if (state.stopped || state.busy) return;
+    if (state.stopped || state.busy || state.synchronizing || state.backendUnknown || state.shuttingDown) return;
     if (state.running) {
       stopNavigation();
       return;
@@ -1082,12 +1228,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       return;
     }
     if (!state.prepared) {
-      // 定位已通过，这一步启动导航栈并使能机器人
-      if (!window.confirm(
-        "开始导航会启动导航栈并请求使能机器狗，机器人将能接受控制指令。\n\n" +
-        "请确认急停在手、场地安全。继续？")) {
-        return;
-      }
+      // 这里只启动规划服务，后端保持运动输出禁用；行走仍须单独确认。
       await startNavigationService();
       return;
     }
@@ -1097,16 +1238,36 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     }
     if (state.distance < 0.15) return toast("已在目标附近，请选择其他目的地。");
     $("#confirm-goal").textContent = goals[state.goal].name;
+    state.executionToken = {
+      server_id: state.runtimeSession?.server_id,
+      run_id: state.runtimeSession?.navigation?.run_id,
+      goal_revision: state.runtimeSession?.navigation?.goal_revision,
+    };
     $("#confirm-dialog").showModal();
   };
   $("#confirm-start").onclick = startNavigation;
-  $("#end-navigation").onclick = () => {
-    intent("nav_stop");
-    clearPreparation();
-    setStatus("定位与导航已结束");
+  $("#end-navigation").onclick = async () => {
+    if (state.shuttingDown) return;
+    if (!window.confirm("结束导航？将先请求停车，再关闭本工作台托管的导航、定位、LIO、雷达和 rosbridge。\n保留地图、Web 后端和 ROS 监测节点，不关闭外部手动节点。")) return;
+    ++state.epoch;
+    state.busy = false;
+    state.pathReady = false;
+    state.shuttingDown = true;
+    renderNav();
+    try {
+      await requireApi().shutdownNavigation();
+      await pollStatus();
+    } catch (error) {
+      state.shuttingDown = false;
+      state.shutdownFailed = true;
+      toast("结束请求未确认：" + error.message);
+      setStatus("不能确认节点已关闭，请重试或检查后端，必要时使用实体急停");
+      renderNav();
+    }
   };
   async function startNavigationService() {
-    if (state.stopped || state.busy) return;
+    if (state.stopped || state.busy || state.shuttingDown || state.backendUnknown) return;
+    const epoch = state.epoch;
     state.localized = true;
     state.busy = true;
     state.operation = "nav";
@@ -1120,22 +1281,27 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         { controller_mode: state.controllerMode },
         "启动导航服务，保持指令桥禁用…",
       );
+      if (epoch !== state.epoch) return;
       state.prepared = true;
     } catch (error) {
+      if (epoch !== state.epoch) return;
       state.prepared = false;
       toast(error.message);
-      setStatus("导航服务未启动，请重试");
+      setStatus("导航服务未启动：" + error.message);
     } finally {
+      if (epoch !== state.epoch) return;
       state.busy = false;
       state.operation = "";
       renderNav();
     }
-    if (state.prepared) await planGoal();
+    if (state.prepared && hasSelectedGoal()) await planGoal();
+    else if (state.prepared) setStatus("导航栈已启动，请选择目的地点位或在地图上选点");
   };
   function selectGoal(id, button) {
-    if (state.stopped || state.busy) return toast("请先完成当前操作。");
+    if (state.stopped || state.busy || state.shuttingDown || state.backendUnknown) return toast("请先完成当前操作。");
     if (state.running) return toast("请先停止导航。");
     state.goal = id;
+    state.goalDraft = true;
     state.pathReady = false;
     state.phase = "idle";
     setPicking(false);
@@ -1160,13 +1326,20 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const force = Boolean(options.force);
     if (scene === state.scene) return;
     if (!force) {
+      if (scene === "map" && state.sessionLocksProject) return toast("请先结束导航/定位会话，再进入建图操作");
       if (state.stopped || state.busy) return toast("请先完成当前操作。");
       if (state.running) return toast("请先停止导航。");
       if ([1, 2].includes(state.stage))
         return toast("请先结束建图并保留或放弃点云。");
     }
     if (!force) clearPreparation();
+    // 两页共用渲染器，但不共用项目选择与异步加载生命周期。
+    if (state.scene === "map") mappingProjectName = state.projectName;
+    else navigationProjectName = state.projectName;
+    clearMappingTraces();
+    state.projectName = scene === "map" ? mappingProjectName : navigationProjectName;
     state.scene = scene;
+    if (scene === "nav") state.view = "map";
     $$("[data-scene]").forEach((b) => {
       b.classList.toggle("selected", b.dataset.scene === scene);
       b.setAttribute("aria-pressed", String(b.dataset.scene === scene));
@@ -1175,9 +1348,14 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     syncViewButtons();
     updateView();
     updateLocal();
-    if (scene === "map") updateMapping();
-    else {
+    if (scene === "map") {
+      updateMapping();
+      if (state.projectName && state.stage > 1) {
+        loadPreview(state.stage <= 3 ? "raw" : state.stage <= 5 ? "prepared" : state.stage === 6 ? "leveled" : "bundle");
+      }
+    } else {
       renderNav();
+      if (state.projectName) loadStaticMap();
       setStatus("请先准备定位");
     }
   }
@@ -1187,6 +1365,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   $("#emergency").onclick = () => {
     if (state.stopped) return;
     intent("nav_stop");
+    if (api) void api.action("stop_motion").catch((error) => toast("停车请求失败：" + error.message));
     stopAnimation();
     state.stopped = true;
     state.pathReady = false;
@@ -1266,6 +1445,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   const locUI = {
     fitness: $("#loc-fitness"),
     rmse: $("#loc-rmse"),
+    reason: $("#loc-reason"),
     badge: $("#loc-badge"),
     startBtn: $("#start-localization"),
     stopBtn: $("#stop-localization"),
@@ -1492,12 +1672,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 根据定位状态刷新卡片、门控与点位可用性。 */
   function renderLocalizationCard() {
-    const confirmed = state.localized;
-    const running = state.localized && !state.busy;
+    const confirmed = state.localized && !state.shuttingDown && !state.backendUnknown;
 
     if (confirmed) {
-      setBadge("已确认", "ok");
-    } else if (state.localized) {
+      setBadge("定位通过", "ok");
+    } else if (state.locStarted) {
       setBadge("匹配中", "warn");
     } else if (state.busy && state.operation === "nav") {
       setBadge("启动中", "warn");
@@ -1505,9 +1684,10 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       setBadge("未启动", "");
     }
 
-    locUI.startBtn.hidden = state.localized;
-    locUI.stopBtn.hidden = !state.localized;
-    locUI.startBtn.disabled = state.busy;
+    locUI.startBtn.hidden = state.locStarted || state.localized;
+    locUI.stopBtn.hidden = !state.locStarted && !state.localized;
+    locUI.startBtn.disabled = state.busy || state.synchronizing || state.backendUnknown || state.shuttingDown || state.shutdownFailed;
+    locUI.stopBtn.disabled = state.shuttingDown;
 
     locUI.gated.setAttribute("aria-disabled", confirmed ? "false" : "true");
     locUI.poseAdd.disabled = !confirmed || state.busy;
@@ -1517,12 +1697,41 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   /** 用后端返回的定位状态更新匹配度与 RMSE。 */
   function applyLiveLocalization(localization) {
-    if (!localization) return;
+    const transform = localization?.accepted ? localization.transform : localization?.preview_transform;
+    state.scanTransformConfirmed = Boolean(localization?.accepted);
+    if (Array.isArray(transform) && transform.length === 4 &&
+        transform.every((row) => Array.isArray(row) && row.length === 4 && row.every(Number.isFinite))) {
+      state.mapToOdom = new Float64Array(16);
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 4; col++) state.mapToOdom[col * 4 + row] = transform[row][col];
+      }
+      renderScan(false);
+    } else {
+      state.mapToOdom = null;
+      if (view3d && state.scene === "nav") {
+        if (state.view === "live") renderScan(false);
+        else view3d.setScanCloud(null);
+      }
+    }
+    if (locUI.reason) {
+      const reason = localization?.reason || "等待定位状态";
+      const timing = Number.isFinite(localization?.compute_ms)
+        ? ` · 计算 ${Math.round(localization.compute_ms)} ms` : "";
+      const scan = state.scene === "nav" && state.view === "live" ? "当前为 camera_init 原始扫描，未做地图变换"
+        : state.scanTransformConfirmed ? "扫描已对齐" : state.mapToOdom
+        ? "黄色扫描仅供预览，未确认" : "可切换「原始扫描」查看雷达数据";
+      locUI.reason.textContent = `${localization?.accepted ? "已通过" : "未通过"}：${reason}${timing} · ${scan}`;
+    }
+    if (!localization) {
+      locUI.fitness.textContent = "—";
+      locUI.rmse.textContent = "—";
+      return;
+    }
     const fitness = Number(localization.fitness || 0);
     const rmse = Number(localization.rmse || 0);
     locUI.fitness.textContent = fitness ? fitness.toFixed(2) : "—";
     locUI.fitness.className =
-      "loc-metric strong" + (fitness >= 0.8 ? " good" : fitness > 0 ? " bad" : "");
+      "loc-metric strong" + (localization.accepted ? " good" : "");
     locUI.rmse.textContent = rmse ? rmse.toFixed(2) + " m" : "—";
   }
 
@@ -1613,11 +1822,13 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   locUI.startBtn.onclick = () => prepareLocalization();
   locUI.stopBtn.onclick = async () => {
+    if (state.prepared) { $("#end-navigation").click(); return; }
     if (api) {
       try {
         await api.stopLocalization();
       } catch (error) {
-        toast(error.message);
+        toast("关闭定位失败，节点可能仍在运行：" + error.message);
+        return;
       }
     }
     clearPreparation();
@@ -1628,25 +1839,117 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   // ── 状态轮询 ──────────────────────────────────────────
   // 每秒拉一次 /api/status：更新匹配度、点位可用性、路径就绪。
+  let sessionMemo = {};
+  let restoringProjectKey = "";
+  let completedShutdown = "";
+
+  function applyRuntimeSnapshot(snapshot) {
+    const recovered = reconcileSession(sessionMemo, snapshot);
+    if (!recovered) return false;
+    if (!recovered.supported) {
+      state.synchronizing = false;
+      state.backendUnknown = true;
+      state.localized = false;
+      state.pathReady = false;
+      state.backendMode = snapshot.mode || "unknown";
+      renderNav();
+      renderServiceStatus(snapshot);
+      setStatus("后端尚不支持会话恢复，请先结束任务并重启后端；不能把初始界面当成节点已停止");
+      return false;
+    }
+    sessionMemo = { serverId: recovered.serverId, sequence: recovered.sequence, goalKey: recovered.goalKey };
+    state.runtimeSession = recovered.session;
+    state.serverTransition = recovered.session.transition || "";
+    state.sessionFailed = recovered.session.navigation?.state === "failed" || recovered.session.localization?.state === "failed";
+    state.synchronizing = false;
+    state.backendUnknown = false;
+    state.shuttingDown = recovered.ending;
+    state.shutdownFailed = recovered.failed;
+    state.sessionHasServices = recovered.hasServices;
+    state.sessionLocksProject = Boolean(recovered.session.localization?.started || recovered.session.navigation?.started || recovered.ending);
+    state.localized = recovered.localized;
+    state.locStarted = recovered.locStarted;
+    state.prepared = recovered.prepared;
+    state.running = recovered.running;
+    state.pathReady = recovered.pathReady;
+    state.phase = recovered.phase;
+    if (recovered.project && (recovered.locStarted || recovered.prepared || recovered.ending)) {
+      const project = recovered.project;
+      const folder = project.folder || project.name;
+      if (state.scene !== "nav") setScene("nav", { force: true });
+      state.projectName = folder;
+      navigationProjectName = folder;
+      state.mapName = project.name;
+      $("#current-map").textContent = project.name;
+      const key = recovered.serverId + ":" + folder;
+      if (restoringProjectKey !== key) {
+        restoringProjectKey = key;
+        clearMappingTraces();
+        void (async () => {
+          await refreshProjects();
+          if (restoringProjectKey !== key) return;
+          await loadStaticMap();
+          if (restoringProjectKey !== key) return;
+          await loadPoses();
+          if (restoringProjectKey !== key) return;
+          const activeGoal = state.runtimeSession?.navigation?.goal;
+          if (!state.goalDraft && activeGoal?.pose_id && poseCache.some((pose) => pose.id === activeGoal.pose_id)) {
+            state.goal = activeGoal.pose_id;
+            renderGoalList();
+          }
+          renderNav();
+        })().catch((error) => toast("恢复地图显示失败：" + error.message));
+      }
+    }
+    if (recovered.restoreGoal) {
+      state.goalDraft = false;
+      const goal = recovered.goal;
+      state.goal = goal ? (goal.pose_id && poseCache.some((pose) => pose.id === goal.pose_id) ? goal.pose_id : "picked") : "";
+      state.goalPoint = goal ? { x: goal.x, y: goal.y, z: goal.z } : null;
+      if (goal) {
+        goals.picked = { name: "当前会话目标", ...state.goalPoint };
+        $("#goal-x").value = goal.x;
+        $("#goal-y").value = goal.y;
+        $("#goal-yaw").value = goal.yaw || 0;
+      } else delete goals.picked;
+    }
+    state.pathReady = recovered.pathReady && !state.goalDraft;
+    const path = snapshot.path;
+    state.route = path?.fresh && path.frame_id === "map" && Array.isArray(path.points) ? path.points : [];
+    state.distance = routeLength(state.route);
+    if (view3d) view3d.setPath(state.route);
+    const operation = recovered.shutdown;
+    if (operation.state === "completed" && completedShutdown !== operation.operation_id) {
+      completedShutdown = operation.operation_id;
+      restoringProjectKey = "";
+      ++state.epoch;
+      state.busy = false;
+      state.operation = "";
+      state.mapToOdom = null;
+      state.goal = "";
+      state.goalDraft = false;
+      state.goalPoint = null;
+      state.route = [];
+      state.distance = 0;
+      resetScanAccumulation();
+      if (view3d) { view3d.clearRobotPose(); view3d.setPath([]); }
+    }
+    renderNav();
+    return true;
+  }
+
   let pollTimer = null;
+  let statusPending = false;
   async function pollStatus() {
-    if (!api) return;
+    if (!api || statusPending) return;
+    statusPending = true;
+    const generation = mappingGeneration;
+    const wasBusy = state.busy;
     try {
       const snapshot = await api.status();
-      applyLiveLocalization(snapshot.localization);
-
-      // 定位算法给出 accepted 即视为通过，直接解锁后续步骤
-      const accepted = Boolean(snapshot.localization && snapshot.localization.accepted);
-      if (accepted && !state.localized && !state.busy) {
-        state.localized = true;
-        renderNav();
-        setStatus("定位已通过，可以开始导航");
-      } else if (!accepted && state.localized && snapshot.mode === "localizing") {
-        // 定位重新失效：收回确认，避免在错误位姿上继续
-        state.localized = false;
-        renderNav();
-        setStatus("定位已失效，请重新定位");
-      }
+      if (generation !== mappingGeneration || wasBusy !== state.busy || abortingMapping) return;
+      if (!applyRuntimeSnapshot(snapshot)) return;
+      applyLiveLocalization(state.runtimeSession?.localization?.process_running ? snapshot.localization : null);
       syncStageFromMode(snapshot);
       // 实时位姿与轨迹：直接用后端 /Odometry 累积的结果
       applyLivePoseAndTrail(snapshot);
@@ -1659,18 +1962,17 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       }
       renderServiceStatus(snapshot);
 
-      const readiness = snapshot.readiness || {};
-      if (!readiness.ready && state.pathReady) {
-        // 后端说路径不再有效（过期或停止），本地同步收回
-        state.pathReady = false;
-        renderNav();
-      }
-      if (accepted !== state.localized && !state.busy) {
-        state.localized = accepted;
-        renderNav();
-      }
+      // 执行许可只由会话快照中的 readiness 恢复，不由本地点数推断。
     } catch (error) {
-      setStatus("后端未响应：" + error.message);
+      state.pathReady = false;
+      state.localized = false;
+      state.backendUnknown = true;
+      state.synchronizing = false;
+      renderNav();
+      renderServiceStatus({ ros_graph_error: "后端未响应" });
+      setStatus("后端未响应，已禁用执行（不代表机器人已停止）：" + error.message);
+    } finally {
+      statusPending = false;
     }
   }
   function startPolling() {
@@ -1705,25 +2007,27 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const localizing = mode === "localizing";
 
     // 建图：进入 mapping 就把阶段拨到「录制中」，离开则回 idle
-    if (mappingBusy && state.stage !== 1) {
+    if (!state.busy && !abortingMapping && mappingBusy && state.stage !== 1) {
       state.stage = 1;
       state.mappingBusy = true;
       // 刷新后如果后端还在建图，自动切到建图场景，用户不用自己找
       if (state.scene !== "map") setScene("map", { force: true });
       updateMapping();
-    } else if (!mappingBusy && state.mappingBusy) {
+    } else if (!state.busy && !abortingMapping && !mappingBusy && state.mappingBusy) {
       // 后端已停止建图（用户点了结束或在别处停掉）
       state.mappingBusy = false;
       if (state.stage === 1) state.stage = 0;
       updateMapping();
     }
 
-    // 定位：后端在定位就标记已启动；后端完全不忙时清掉这个标记
+    // 定位运行与匹配通过分开；刷新页面后也要恢复关闭按钮。
+    const wasLocStarted = state.locStarted;
     if (localizing) {
       state.locStarted = true;
     } else if (mode === "idle" && state.locStarted && !state.localized) {
       state.locStarted = false;
     }
+    if (wasLocStarted !== state.locStarted) renderLocalizationCard();
   }
 
   // ── 常驻实时状态栏 ────────────────────────────────────
@@ -1794,47 +2098,36 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
 
   // ── 服务监测与遥测 ────────────────────────────────────
   function renderServiceStatus(snapshot) {
-    const locChip = $("#svc-loc");
-    if (locChip) {
-      const loc = snapshot.localization || {};
-      const accepted = Boolean(loc.accepted);
-      const fitness = Number(loc.fitness || 0);
-      locChip.textContent = accepted
-        ? `定位 ${fitness.toFixed(2)}`
-        : loc.fitness
-          ? `定位 ✗ ${fitness.toFixed(2)}`
-          : "定位未启动";
-      locChip.className = "svc-chip " + (accepted ? "up" : loc.fitness ? "down" : "");
+    const bar = $("#service-bar");
+    if (!bar) return;
+    bar.replaceChildren();
+    if ("ros_running" in snapshot && !("ros_nodes" in snapshot)) {
+      const notice = document.createElement("span");
+      notice.className = "svc-chip down";
+      notice.textContent = "节点接口未更新：请结束当前任务后重启后端";
+      bar.appendChild(notice);
+      return;
     }
-
-    // 进程与端口分开看：雷达/LIO 由后端进程表反映，其余看端口
-    const processes = snapshot.processes || {};
-    for (const [chipId, name, label] of [
-      ["livox", "livox", "雷达"],
-      ["lio", "fastlio", "LIO"],
-    ]) {
-      const chip = $("#svc-" + chipId);
-      if (!chip) continue;
-      const info = processes[name];
-      const running = Boolean(info && info.returncode === null);
-      chip.textContent = `${label} ${running ? "✓" : "✗"}`;
-      chip.className = "svc-chip " + (running ? "up" : "down");
-    }
-
-    const services = snapshot.services || {};
-    const map = {
-      navweb: "nav_web",
-      workbench: "workbench",
-      rosbridge: "rosbridge",
-      kpanel: "kpanel",
-    };
-    Object.entries(map).forEach(([chipId, name]) => {
-      const chip = $("#svc-" + chipId);
-      if (!chip) return;
-      const state = String(services[name] || "");
-      const listening = state.startsWith("listening");
-      chip.textContent = `${name} ${listening ? "✓" : "✗"}`;
-      chip.className = "svc-chip " + (listening ? "up" : "down");
+    const known = Array.isArray(snapshot.ros_nodes);
+    const counts = new Map();
+    if (known) snapshot.ros_nodes.forEach((name) => counts.set(name, (counts.get(name) || 0) + 1));
+    const expected = [
+      "/livox_lidar_publisher", "/laser_mapping", "/open3d_loc",
+      "/jie_path_node", "/trajectory_adapter", "/trajectory_controller",
+      "/workbench_ros_bridge", "/rosbridge_websocket", "/rosapi",
+    ];
+    const names = [...new Set([...expected, ...counts.keys()])];
+    names.forEach((name) => {
+      const count = counts.get(name) || 0;
+      const chip = document.createElement("span");
+      chip.className = "svc-chip" + (known && count === 1 ? " up" : known && count > 1 ? " down" : "");
+      chip.textContent = `${name} ${!known ? "?" : count > 1 ? `重复 ×${count}` : count === 1 ? "✓" : "—"}`;
+      chip.title = !known
+        ? "ROS 图未知：" + (snapshot.ros_graph_error || "后端未连接、ROS 未启用或需要重启后端")
+        : count > 1 ? "发现重名节点，请检查重复启动"
+        : count ? "ROS 图中存在此节点；不代表数据就绪或可以运动"
+        : "ROS 图中未发现此节点，可能尚未启动";
+      bar.appendChild(chip);
     });
   }
 
@@ -1925,10 +2218,14 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function updateView() {
     if (!view3d) return;
     const mode = state.view || "map";
+    if (state.lastScan) renderScan(false);
 
     view3d.setGroupVisible("map", mode === "map");
-    view3d.setGroupVisible("scan", mode === "live");
+    view3d.setGroupVisible("scan", state.scene === "map" ? mode === "live" :
+      inputChecked("#show-scan", true) && (mode === "live" || (mode === "map" && Boolean(state.mapToOdom))));
     view3d.setGroupVisible("compare", mode === "map");
+    view3d.setGroupVisible("reference", true);
+    view3d.setGroupVisible("ground", state.scene === "map" && state.stage === 5 && mode === "map");
 
     if (mode === "grid") {
       applyLayers();
@@ -1952,12 +2249,16 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     const scene = state.scene;
     $$("[data-view]").forEach((button) => {
       const owner = button.dataset.for || "nav";
-      button.hidden = owner !== scene;
+      button.hidden = scene === "map"
+        ? (state.stage === 1 ? button.dataset.view !== "live" : button.dataset.view === "live")
+        : button.dataset.view === "live" ? false : owner !== scene;
+      if (button.dataset.view === "live") button.textContent = scene === "nav" ? "原始扫描" : "实时";
+      button.disabled = scene === "map" && button.dataset.view === "grid" && state.stage !== 7;
     });
 
     // 图层选择只对静态地图有意义，建图场景（只有实时扫描）用不到
     const layersButton = $("#layers-button");
-    if (layersButton) layersButton.hidden = scene !== "nav";
+    if (layersButton) layersButton.hidden = scene !== "nav" && !(scene === "map" && state.stage === 7);
     if (scene !== "nav") {
       const popover = $("#layers-popover");
       if (popover) popover.hidden = true;
@@ -1968,9 +2269,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (scene === "map") setMapEmpty(false);
     else if (!state.projectName) setMapEmpty(true);
     // 建图场景没有「当前视图」的概念，固定实时
-    if (scene === "map" && state.view !== "live") {
+    if (scene === "map" && state.stage === 1 && state.view !== "live") {
       state.view = "live";
-    } else if (scene === "nav" && state.view === "live") {
+    } else if (scene === "map" && state.stage !== 1 && state.view === "live") {
       state.view = "map";
     }
     $$("[data-view]").forEach((b) => {
@@ -2081,10 +2382,11 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     );
   };
   $("#goal-yaw").onchange = () => {
-    if (state.running || state.busy) {
+    if (state.running || state.busy || state.shuttingDown || state.backendUnknown) {
       toast("停止导航后重新规划，终点朝向才会生效。");
       return;
     }
+    state.goalDraft = true;
     state.pathReady = false;
     state.phase = "idle";
     renderNav();
@@ -2099,6 +2401,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     state.backend = $("#localization-backend").value;
   };
   $("#map-picker").onclick = () => {
+    if (state.sessionLocksProject || state.locStarted || state.prepared)
+      return toast("请先结束当前导航/定位会话，再切换地图");
     if (state.running || state.busy || state.stopped)
       return toast("请先结束当前操作。");
     // 打开时把当前选中项也标出来
@@ -2116,6 +2420,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   };
 
   $("#project-load").onclick = async () => {
+    if (state.sessionLocksProject || state.locStarted || state.prepared) return toast("请先结束当前会话再切换地图");
     if (!pendingProject) return;
     const project = projectCache.find((p) => p.name === pendingProject);
     if (!project || !project.nav_ready) {
@@ -2179,8 +2484,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     ["先记录周围的空间", "开始后遥控机器人缓慢经过建图区域。", "开始建图"],
     ["正在记录空间", "结束后等待点云写入，再决定保留或放弃。", "结束建图"],
     [
-      "检查本次点云",
-      "保留前请确认地图完整，未处理的点云还不能导航。",
+      "检查本次完整地图",
+      "录制已结束。请查看全图，选择保存或丢弃；未处理的点云还不能导航。",
       "保留地图",
     ],
     ["整理已保留的点云", "预处理会生成新文件，并保留原始点云。", "处理点云"],
@@ -2197,12 +2502,28 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     ],
     [
       "地图包已完成",
-      "演示流程完成；实际结果仍需预览和完整性校验。",
+      "地图包已生成，可以直接切换点云 / 栅格查看最终结果。",
       "新建另一张地图",
     ],
   ];
   function updateMapping() {
-    const copy = mappingCopy[state.stage];
+    const awaitingProject = mappingMode === "continue" && !state.projectName;
+    const copy = awaitingProject
+      ? ["加载已有地图", "选择项目后点击加载地图，将显示该项目最后完成阶段的结果。", "请先加载地图"]
+      : mappingCopy[state.stage];
+    syncViewButtons();
+    $("#mapping-project-load").hidden = mappingMode !== "continue";
+    $("#mapping-project-load").disabled = state.busy || abortingMapping || !$("#mapping-project").value;
+    $("#mapping-project-load").textContent = state.busy ? "处理中…" : "加载地图";
+    $("#abort-mapping").disabled = abortingMapping || (state.stage === 0 && !state.busy)
+      || (state.busy && state.operation !== "map");
+    $("#abort-mapping").textContent = abortingMapping ? "正在中止…" : "中止本次流程";
+    $$("[data-mapmode]").forEach((button) => { button.disabled = state.busy || state.stage === 1 || state.stage === 2; });
+    $("#mapping-project").disabled = state.busy || abortingMapping;
+    $("#ground-candidate").disabled = state.busy || abortingMapping;
+    $("#ground-confirm").disabled = state.busy || abortingMapping;
+    $("#keep-map").disabled = state.busy;
+    $("#discard-map").disabled = state.busy;
     $("#mapping-title").textContent = copy[0];
     $("#mapping-description").textContent = copy[1];
     $("#mapping-action").textContent = state.busy ? "处理中…" : copy[2];
@@ -2210,7 +2531,9 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     $("#mapping-action").disabled =
       state.stopped ||
       state.busy ||
-      (state.stage === 5 && !$("#ground-confirm").checked) ||
+      abortingMapping ||
+      awaitingProject ||
+      (state.stage === 5 && (!state.candidateReady || !$("#ground-confirm").checked)) ||
       (state.backendMode === "localizing");
     const active = state.stage <= 2 ? 0 : state.stage <= 6 ? 1 : 2;
     $$(".mapping-steps li").forEach((li, i) => {
@@ -2227,10 +2550,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
       "checking-ground",
       state.stage === 5 && state.scene === "map",
     );
-    // 找平阶段自动显示栅格，便于对照地面
-    if (view3d && state.scene === "map" && state.stage >= 5) {
-      view3d.setGroupVisible("grid", true);
-    }
+    updateView();
     if (!state.stopped)
       setStatus(
         state.stage === 1
@@ -2250,18 +2570,31 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     method = "POST",
     path = "/api/action",
   ) {
+    const generation = ++mappingGeneration;
     state.busy = true;
     state.operation = "map";
     updateMapping();
     let failed = "";
     try {
-      const result = await call(action, data, message, method, path);
+      activeMappingAction = action;
+      activeMappingRequest = call(action, data, message, method, path);
+      const result = await activeMappingRequest;
       // 以后端返回的实际结果推进，不靠本地设定
+      if (generation !== mappingGeneration) return;
       applyMappingResult(action, result);
+      if (action === "finish") void loadPreview("raw");
+      if (action === "process") void loadPreview("prepared");
+      if (action === "level") void loadPreview("leveled");
+      if (action === "package") void loadPreview("bundle");
+      if (action !== "start" && action !== "ground_propose") await refreshProjects();
     } catch (error) {
+      if (generation !== mappingGeneration) return;
       failed = error.message;
       toast(failed);
     } finally {
+      activeMappingRequest = null;
+      activeMappingAction = "";
+      if (generation !== mappingGeneration) return;
       state.busy = false;
       state.operation = "";
       updateMapping();
@@ -2278,6 +2611,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   function applyMappingResult(action, result) {
     switch (action) {
       case "start":
+        clearMappingTraces();
+        state.projectName = "";
         state.stage = 1;
         // 新一轮建图：清掉上一轮的累积点，避免新旧混在一起
         resetScanAccumulation();
@@ -2287,6 +2622,8 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         setStatus("建图中，实时视图等待雷达数据…");
         break;
       case "finish":
+        clearMappingTraces();
+        state.mappingBusy = false;
         // 切回能看到全貌的视角
         if (view3d) view3d.resetView();
         // 后端已把点云归档到项目目录。这里**不直接进入预处理**，
@@ -2315,6 +2652,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
         break;
       }
       case "level":
+        if (view3d) view3d.setGroundCandidate(null);
         if (result && result.file) state.mappingFile = result.file;
         state.candidateReady = false;
         state.stage = 6;
@@ -2350,18 +2688,24 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
   }
   $("#ground-confirm").onchange = updateMapping;
   $("#discard-map").onclick = async () => {
-    if (state.busy || state.stopped || !api) return;
+    if (state.busy || state.stopped || abortingMapping || !api) return;
     if (!window.confirm("放弃会删除本次录制的地图，确认？")) return;
     try {
+      state.busy = true;
+      updateMapping();
       await api.action("discard", { project: state.projectName });
       state.stage = 0;
       state.projectName = "";
       $("#mapping-name").textContent = "本次建图";
       clearMappingTraces();
       updateMapping();
+      await refreshProjects();
       toast("已放弃，录制的点云已删除");
     } catch (error) {
       toast(error.message);
+    } finally {
+      state.busy = false;
+      updateMapping();
     }
   };
 
@@ -2372,16 +2716,64 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
    * 空状态 —— 否则用户会以为还在建图，或者把上一轮的残影当成新数据。
    */
   function clearMappingTraces() {
+    ++previewGeneration;
+    if (previewController) previewController.abort();
+    previewController = null;
     resetScanAccumulation();
+    layersCache = null;
+    $("#preview-info").textContent = "尚未加载";
+    $("#preview-retry").hidden = true;
     if (!view3d) return;
+    view3d.setStaticCloud(null);
+    view3d.clearCompareCloud();
+    view3d.setGroundCandidate(null);
+    LAYER_IDS.forEach((name) => view3d.setLayerPoints(name, null));
     view3d.setTrajectory([]);
     view3d.clearRobotPose();
     view3d.clearStartPoseMarker();
     view3d.resetView();
     setMapEmpty(state.scene !== "map");
   }
+  $("#abort-mapping").onclick = async () => {
+    if (abortingMapping || !api) return;
+    if (!window.confirm("中止本次流程？正在进行的处理将终止，已完成阶段保留，不会丢弃地图。")) return;
+    const wasRecording = state.stage === 1;
+    const pending = activeMappingRequest;
+    const pendingAction = activeMappingAction;
+    abortingMapping = true;
+    ++mappingGeneration;
+    ++previewGeneration;
+    updateMapping();
+    try {
+      await api.action("abort_processing");
+      // 启动/落盘必须先收敛，不能一边启动一边声称已经中止。
+      if (pending && ["start", "finish"].includes(pendingAction)) await pending;
+      if ((wasRecording && pendingAction !== "finish") || pendingAction === "start") {
+        await api.action("finish", { name: STATE_TEMP_PROJECT_NAME });
+      }
+      clearMappingTraces();
+      state.stage = 0;
+      state.mappingBusy = false;
+      state.projectName = "";
+      state.mappingFile = "";
+      state.candidateReady = false;
+      groundCandidates = [];
+      $("#ground-confirm").checked = false;
+      $("#mapping-name").textContent = "本次建图";
+      await refreshProjects();
+      toast("已中止；已完成阶段保留，可从处理已有地图继续");
+    } catch (error) {
+      toast("中止未完成：" + error.message);
+    } finally {
+      abortingMapping = false;
+      state.busy = false;
+      state.operation = "";
+      updateMapping();
+    }
+  };
   $("#mapping-action").onclick = async () => {
-    if (state.stopped || state.busy) return;
+    if (state.stopped || state.busy || abortingMapping) return;
+    if (mappingMode === "continue" && !state.projectName) return;
     if (state.stage === 0) {
       clearPreparation();
       await mappingStep("start", {}, "启动建图服务…", 1);
@@ -2397,7 +2789,7 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (state.stage === 3) {
       await mappingStep(
         "process",
-        { voxel: inputNumber("#sample", 0.05) },
+        {}, // 下采样统一使用默认 0.05 m，不依赖界面控件
         "处理点云，等待新文件…",
         4,
       );
@@ -2425,17 +2817,15 @@ import { poseToMatrix, multiplyMatrix, transformPoints } from "./geometry.js";
     if (state.stage === 6) {
       await mappingStep(
         "package",
-        {
-          resolution: inputNumber("#resolution", 0.3),
-          robot_radius: inputNumber("#robot-radius", 0.25),
-
-        },
+        {}, // 导航地图使用默认分辨率 0.3 m、车体半径 0.25 m
         "等待地图包生成与校验…",
         7,
       );
       return;
     }
+    clearMappingTraces();
     state.stage = 0;
+    state.projectName = "";
     state.candidateReady = false;
     state.mappingFile = "";
     $("#ground-confirm").checked = false;

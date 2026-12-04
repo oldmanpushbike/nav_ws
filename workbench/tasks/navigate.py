@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import uuid
 from typing import Any
 
 from .base import Task, TaskContext, TaskResult
@@ -34,6 +35,9 @@ class NavigateTask(Task):
         self._controller_mode = "unified"
         self._goal: dict | None = None
         self._stopped = False
+        self._executing = False
+        self._goal_revision = 0
+        self.run_id = ""
 
     def _start(self, **kwargs: Any) -> TaskResult:
         project = kwargs.get("project")
@@ -46,13 +50,20 @@ class NavigateTask(Task):
         if mode not in ("unified", "unified_scan", "d1", "scan"):
             return TaskResult.failure(f"未知控制器: {mode}")
         self._controller_mode = mode
+        self.run_id = uuid.uuid4().hex
         self._stopped = False
+        self._goal = None
+        self._executing = False
 
         # 让导航栈复用已有的 rosbridge（建图时已按需要拉起），
         # 避免两个实例抢 9090。launch_web 保持 false 就不会再起一个。
         args = ["ros2", "launch", str(_WS_ROOT / "scripts/workbench_navigation.launch.py"),
-                f"controller_mode:={mode}", "launch_web:=false"]
-        self.context.runtime.spawn("nav", args, ports=(8081, 9090))
+                f"controller_mode:={mode}", "launch_web:=false",
+                f"package_path:={project.root if project.legacy else project.bundle_dir}"]
+        # 启动栈仅用于预览，先撤销运动使能；只有明确执行才重新使能。
+        if not self.context.publish_stop():
+            return TaskResult.failure("无法禁用运动输出，拒绝启动导航栈")
+        self.context.runtime.spawn("nav", args)
         return TaskResult.success("导航栈已启动", controller_mode=mode)
 
     # ── 目标 ──────────────────────────────────────────────
@@ -63,6 +74,13 @@ class NavigateTask(Task):
         if not self.context.runtime.ros_ready():
             return TaskResult.failure("ROS 未就绪，无法下发目标")
 
+        if self._executing:
+            if not self.context.publish_stop():
+                return TaskResult.failure("未能撤销上一目标的运动许可，拒绝更换目标")
+            self._executing = False
+            self._stopped = True
+        if self.context.ros is not None and hasattr(self.context.ros, "clear_path"):
+            self.context.ros.clear_path()
         published = self.context.publish_goal(x, y, z, yaw, frame_id)
         if not published:
             return TaskResult.failure("目标点发布失败，请检查 rosbridge")
@@ -70,6 +88,8 @@ class NavigateTask(Task):
         self._goal = dict(x=float(x), y=float(y), z=float(z),
                           yaw=float(yaw), frame_id=frame_id)
         self._stopped = False
+        self._executing = False
+        self._goal_revision += 1
         return TaskResult.success("目标已下发，等待规划结果", goal=self._goal)
 
     # ── 就绪判断 ──────────────────────────────────────────
@@ -86,6 +106,8 @@ class NavigateTask(Task):
             path_age is None or path_age <= PATH_MAX_AGE)
 
         reasons: list[str] = []
+        if not self._active or not self.context.runtime.running("nav"):
+            reasons.append("导航栈没有运行")
         if not accepted:
             reasons.append("定位未通过匹配")
         elif fitness < MIN_FITNESS:
@@ -98,6 +120,11 @@ class NavigateTask(Task):
             reasons.append("已停止，重新规划后才能执行")
         if self._goal is None:
             reasons.append("还没有设置目标点")
+        elif path_count >= 2 and path.get("last_point"):
+            endpoint = path["last_point"]
+            if ((float(endpoint[0]) - self._goal["x"]) ** 2 +
+                    (float(endpoint[1]) - self._goal["y"]) ** 2) ** 0.5 > 0.5:
+                reasons.append("规划路径尚未对应当前目标")
 
         return {
             "ready": not reasons,
@@ -114,23 +141,35 @@ class NavigateTask(Task):
             return TaskResult.failure("不能执行：" + "；".join(state["reasons"]),
                                      readiness=state)
 
+        if self._executing:
+            return TaskResult.success("执行请求已提交，请查看控制器反馈", already_requested=True)
         published = self.context.publish_action("nav_execute")
         if not published:
             return TaskResult.failure("执行指令发送失败")
         self._stopped = False
+        self._executing = True
         return TaskResult.success("已下发执行指令", readiness=state)
 
     def stop(self, *, full: bool = False) -> TaskResult:
         """停止运动。full=True 时连整个导航栈一起关掉。"""
-        if not self._active:
+        if not self._active and not self.context.runtime.running("nav"):
             return TaskResult.failure("导航栈没有运行")
 
-        self.context.publish_stop()
+        published = self.context.publish_stop()
         self._stopped = True
+        self._executing = False
+        if not published and not full:
+            return TaskResult.failure("停止指令发送失败，请立即检查机器人控制链路")
 
         if full:
             held = self.context.runtime.stop("nav", "bridge")
+            remaining = [name for name in self.process_names if self.context.runtime.running(name)]
+            if held or remaining:
+                self._active = bool(remaining)
+                return TaskResult.failure("导航关闭未完成：" + "；".join(map(str, held + remaining)), remaining=remaining)
             self._active = False
+            self._goal = None
+            self.project = None
             self._started_at = None
             self.context.emit("task_stopped", {"task": type(self).__name__})
             message = "导航已关闭"
@@ -139,7 +178,7 @@ class NavigateTask(Task):
             return TaskResult.success(message, released_ports=held)
 
         return TaskResult.success(
-            "已停止运动，需要重新规划才能再次执行",
+            "已发送停车请求，等待控制反馈；需要重新规划才能再次执行",
             needs_replan=True,
         )
 

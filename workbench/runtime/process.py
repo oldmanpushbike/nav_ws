@@ -85,14 +85,14 @@ class ProcessRuntime:
         """停止指定服务，返回仍被占用的端口（字符串形式，可直接展示）。"""
         held: list[str] = []
         for name in names:
-            if self.running(name):
+            if self._manager.get(name) is not None:
                 try:
                     self._manager.stop(
                         name, expect_ports=self._declared_ports.get(name, ()))
                 except Exception as exc:             # noqa: BLE001
                     held.append(f"{name}: {exc}")
-            # 兜底：清掉同名但不在托管表里的进程
-            self._reap_external(name)
+            # 只管理本实例创建的进程组；同名外部节点不代表本实例拥有它。
+            # 禁止按 pgrep 模糊匹配自动清理用户手动启动的服务。
         return held
 
     def _reap_external(self, name: str) -> int:
@@ -133,14 +133,15 @@ class ProcessRuntime:
         return killed
 
     def stop_all(self) -> list[str]:
-        """停掉所有已知服务，包括不在托管表里的同名进程。"""
-        names = set(self._manager.names()) | set(self.EXTERNAL_PATTERNS)
-        return self.stop(*sorted(names))
+        """只停止本实例登记的服务，不收养或清理外部同名进程。"""
+        names = set(self._manager.names())
+        order = [name for name in ("nav", "bridge", "localization", "fastlio", "livox", "rosbridge") if name in names]
+        return self.stop(*(order + sorted(names - set(order))))
 
     # ── 查询 ──────────────────────────────────────────────
     def running(self, name: str) -> bool:
         process = self._manager.get(name)
-        return process is not None and process.alive()
+        return process is not None and (process.alive() or bool(process.group_members()))
 
     def pid(self, name: str) -> int | None:
         process = self._manager.get(name)

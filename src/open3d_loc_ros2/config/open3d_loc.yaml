@@ -10,8 +10,13 @@
     # 输出坐标系
     map_frame: "map"
     odom_frame: "camera_init"              # 与现有 TF 链一致
+    imu_topic: "/livox/imu"
+    gravity_alignment: true                 # MID360 内置 IMU：静止估计重力，补偿安装倾斜
+    gravity_min_samples: 50
+    init_confirmations: 3                   # 连续稳定候选通过后才接受定位
 
     # 配准参数
+    omp_threads: 2                         # 限制计算线程，避免与 LIO 抢占全部 CPU
     voxel_size: 0.3                        # 多尺度 ICP 的基础体素
     max_points_source: 50000
     max_points_target: 200000
@@ -24,13 +29,16 @@
 
     # 单次修正上限：ICP 结果与初值的最大允许偏差（防止一帧跳变）
     # 初值填得离实际位置较远时会被拒，可适当放宽；稳定后再收紧。
-    # 0 或负数 = 不检查（与原 Python 版行为一致，只判 fitness）
-    # 初值还比较粗时建议留 0，让 ICP 自己走过去；稳定后再收紧。
-    max_correction_translation: 0.0        # 米，0=不检查
-    max_correction_angle_deg: 0.0          # 度，0=不检查
+    # 初始化与稳定跟踪使用不同门限，不通过关闭跟踪保护来容忍粗初值。
+    max_correction_translation: 0.6        # 稳定跟踪期，米
+    max_correction_angle_deg: 12.0         # 稳定跟踪期，度
+    max_init_translation: 3.0              # 初始化允许的修正距离，米
+    max_init_angle_deg: 25.0               # 重力校正后初始化允许的旋转修正，度
+    max_inlier_rmse: 0.25                  # 配准误差上限，米
 
-    # 初始位姿（map->camera_init）。全 0 表示从原点附近开始；
-    # 机器人启动时若不在原点，请填写实际值与朝向（度）。
+    # 初值是当前 IMU/body 在 map 中的位置和水平朝向，角度统一为弧度。
+    # 开启 gravity_alignment 时 roll/pitch 来自重力，不使用人为倾角。
+    # z 为 IMU/body 中心高度，不是地面高度或机器人脚底高度。
     init_x: 0.0
     init_y: 0.0
     init_z: 0.0

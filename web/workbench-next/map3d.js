@@ -261,7 +261,9 @@ export class MapView3D {
       map: new THREE.Group(),
       compare: new THREE.Group(),   // 处理前后的另一份点云，用于对比
       scan: new THREE.Group(),
-      grid: new THREE.Group(),
+      grid: new THREE.Group(),       // 导航规划栅格
+      reference: new THREE.Group(),  // z=0 水平参考网格
+      ground: new THREE.Group(),     // 地面候选高亮
       path: new THREE.Group(),
       robot: new THREE.Group(),
       //: 建图/导航走过的轨迹（黄色线）
@@ -333,16 +335,16 @@ export class MapView3D {
   }
 
   _buildGrid() {
-    const size = 60;
-    const divisions = 60;
+    const size = 100;
+    const divisions = 100;
     // GridHelper 默认躺在 XZ 平面（Y 向上）。ROS 的地面是 XY 平面，
     // 所以绕 X 转 90° 让它躺到 XY 上，高度放在 z 略低于 0。
     // 深色底下的网格：主线略亮、次线更暗
     const grid = new THREE.GridHelper(size, divisions, 0x526079, 0x26344a);
     grid.rotation.x = Math.PI / 2;
     grid.position.z = -0.01;
-    this.groups.grid.add(grid);
-    this.groups.grid.visible = false;
+    this.groups.reference.add(grid);
+    this.groups.reference.visible = true;
   }
 
   _buildGroundPicker() {
@@ -466,6 +468,8 @@ export class MapView3D {
       this.groups.scan.add(this.scanPoints);
     }
 
+    this.scanPoints.material.opacity = parsed.unconfirmed ? 0.45 : 0.85;
+    const previewColor = parsed.unconfirmed ? new THREE.Color(0xffb020) : null;
     const geometry = this.scanPoints.geometry;
     // 点数超出预分配容量时扩容（数组翻倍，避免每帧重分配）
     if (limited.count > this.scanCapacity) {
@@ -494,7 +498,7 @@ export class MapView3D {
       if (z > maxZ) maxZ = z;
     }
     for (let i = 0; i < limited.count; i++) {
-      const color = heightColor(limited.positions[i * 3 + 2], minZ, maxZ);
+      const color = previewColor || heightColor(limited.positions[i * 3 + 2], minZ, maxZ);
       colorAttr.array[i * 3] = color.r;
       colorAttr.array[i * 3 + 1] = color.g;
       colorAttr.array[i * 3 + 2] = color.b;
@@ -602,9 +606,9 @@ export class MapView3D {
 
   /** 高亮地面候选平面（绿色）。 */
   setGroundCandidate(points) {
-    const existing = this.groups.grid.getObjectByName("ground-candidate");
+    const existing = this.groups.ground.getObjectByName("ground-candidate");
     if (existing) {
-      this.groups.grid.remove(existing);
+      this.groups.ground.remove(existing);
       existing.geometry.dispose();
       existing.material.dispose();
     }
@@ -624,8 +628,8 @@ export class MapView3D {
     });
     const object = new THREE.Points(geometry, material);
     object.name = "ground-candidate";
-    this.groups.grid.add(object);
-    this.groups.grid.visible = true;
+    this.groups.ground.add(object);
+    this.groups.ground.visible = true;
   }
 
   /** 对比点云：与静态地图叠加，看处理前后差异。 */
