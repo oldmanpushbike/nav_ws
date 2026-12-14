@@ -22,6 +22,7 @@ def main():
     parser.add_argument('--nav-height', type=float, default=1.5,
                         help='导航层保留高度（相对地面，米）；天花板/桌面不进导航图，定位图不受影响')
     parser.add_argument('--domain', type=int, default=71)
+    parser.add_argument('--output-dir', type=Path)
     args = parser.parse_args()
     live_domain = int(os.environ.get('ROS_DOMAIN_ID', '30'))
     if args.domain == live_domain:
@@ -36,8 +37,9 @@ def main():
     from jie_map_msgs.srv import SaveNavigationMapPackage, GetNavigationMapMeta
     import numpy as np
     ws = Path(__file__).resolve().parents[1]
-    out = ws / 'maps' / datetime.now().strftime('bundle_%Y%m%d_%H%M%S_%f')
-    out.mkdir(parents=True)
+    build_id = datetime.now().strftime('bundle_%Y%m%d_%H%M%S_%f')
+    out = args.output_dir or ws / 'maps' / build_id
+    out.mkdir(parents=True, exist_ok=args.output_dir is not None)
     processes = []
     rclpy.init()
     node = Node('workbench_package_builder')
@@ -74,7 +76,7 @@ def main():
             shutil.copy2(args.source.with_name('processing.json'), out/'source_processing.json')
         spawn('octo_planner/jie_path_node', dict(robot_radius=args.radius, require_ground_support='true',
               strict_direct_ground_support='false', ground_support_depth_cells=1,
-              ground_support_xy_radius_cells=1, preblocked_costmap_weight=2.5, map_id=out.name,
+              ground_support_xy_radius_cells=1, preblocked_costmap_weight=2.5, map_id=build_id,
               navigation_max_height=1.5, step_free_cells=1, step_cost_cells=2,
               step_blocked_cells=3, min_region_cells=4,
               step_penalty_weight=2.0, step_penalty_radius=1,

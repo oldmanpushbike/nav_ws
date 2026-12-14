@@ -262,6 +262,10 @@ export class MapView3D {
       compare: new THREE.Group(),   // 处理前后的另一份点云，用于对比
       scan: new THREE.Group(),
       grid: new THREE.Group(),       // 导航规划栅格
+      scanInput: new THREE.Group(),
+      scanOccupied: new THREE.Group(),
+      scanInflated: new THREE.Group(),
+      scanPath: new THREE.Group(),
       reference: new THREE.Group(),  // z=0 水平参考网格
       ground: new THREE.Group(),     // 地面候选高亮
       path: new THREE.Group(),
@@ -398,17 +402,29 @@ export class MapView3D {
   _buildPathLine() {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
-    const material = new THREE.LineBasicMaterial({ color: 0x00a896, linewidth: 2 });
+    const material = new THREE.LineBasicMaterial({ color: 0xa855f7, depthTest: false, depthWrite: false });
     this.pathLine = new THREE.Line(geometry, material);
+    this.pathLine.renderOrder = 9;
     this.pathLine.visible = false;
     this.groups.path.add(this.pathLine);
 
-    this.goalMarker = new THREE.Mesh(
-      new THREE.SphereGeometry(0.16, 16, 16),
-      new THREE.MeshLambertMaterial({ color: 0xff3b30 }),
-    );
+    const goalMaterial = new THREE.MeshBasicMaterial({ color: 0xff3b30, depthTest: false, depthWrite: false });
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 16), goalMaterial);
+    const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.48, 12), goalMaterial);
+    arrow.rotation.z = -Math.PI / 2; // +X at yaw=0
+    arrow.position.x = 0.38;
+    dot.renderOrder = arrow.renderOrder = 10;
+    this.goalMarker = new THREE.Group();
+    this.goalMarker.add(dot, arrow);
     this.goalMarker.visible = false;
-    this.groups.path.add(this.goalMarker);
+    this.root.add(this.goalMarker);
+    this.localTarget = new THREE.Mesh(
+      new THREE.SphereGeometry(0.12, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x3b82f6, depthTest: false, depthWrite: false }),
+    );
+    this.localTarget.renderOrder = 11;
+    this.localTarget.visible = false;
+    this.root.add(this.localTarget);
   }
 
   // ── 数据写入 ──────────────────────────────────────────
@@ -664,11 +680,47 @@ export class MapView3D {
     this.robot.visible = true;
   }
 
+  /** 目的地与规划路径独立显示：选点成功不表示已有路径。 */
+  setGoalMarker(point) {
+    this.goalMarker.visible = Boolean(point);
+    if (point) {
+      this.goalMarker.position.set(point.x, point.y, point.z + 0.2);
+      this.goalMarker.rotation.z = point.yaw;
+    }
+  }
+
+  setScanGridPoints(layer, positions, color, size, opacity) {
+    this._replaceGroup(this.groups[layer], () => {
+      if (!positions?.length) return [];
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      return [new THREE.Points(geometry, new THREE.PointsMaterial({
+        color, size, transparent: true, opacity, depthWrite: false,
+      }))];
+    });
+  }
+
+  setScanPath(points) {
+    this._replaceGroup(this.groups.scanPath, () => {
+      if (!points || points.length < 2) return [];
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(points.flat(), 3));
+      const line = new THREE.Line(geometry,
+        new THREE.LineBasicMaterial({ color: 0x22d3ee, depthTest: false, depthWrite: false }));
+      line.renderOrder = 10;
+      return [line];
+    });
+  }
+
+  setLocalTarget(point) {
+    this.localTarget.visible = Boolean(point);
+    if (point) this.localTarget.position.set(point.x, point.y, point.z);
+  }
+
   /** 规划路径（map 系点列）。 */
   setPath(points) {
     if (!points || points.length < 2) {
       this.pathLine.visible = false;
-      this.goalMarker.visible = false;
       return;
     }
     const positions = new Float32Array(points.length * 3);
@@ -682,10 +734,6 @@ export class MapView3D {
     geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     this.pathLine.geometry = geometry;
     this.pathLine.visible = true;
-
-    const last = points[points.length - 1];
-    this.goalMarker.position.set(last[0], last[1], last[2] + 0.2);
-    this.goalMarker.visible = true;
   }
 
   setGroupVisible(name, visible) {
@@ -758,6 +806,7 @@ export class MapView3D {
     this.renderer.domElement.style.cursor = enabled ? "crosshair" : "grab";
     if (!enabled) {
       this._dragOrigin = null;
+      this._lastDraggedYaw = null;
     }
   }
 
@@ -828,7 +877,7 @@ export class MapView3D {
   _onPointerUp(event) {
     if (!this._dragOrigin) return;
     const origin = this._dragOrigin;
-    const yaw = this._lastDraggedYaw ?? 0;
+    const yaw = this._lastDraggedYaw ?? null;
     this._dragOrigin = null;
     this._lastDraggedYaw = null;
     try {

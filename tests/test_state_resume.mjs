@@ -22,7 +22,7 @@ const ctx = {
 };
 
 const run = new Function("state", "setScene", "updateMapping",
-  `${fnSrc}\n return syncStageFromMode;`)(
+  `const abortingMapping = false; const renderLocalizationCard = () => {};\n${fnSrc}\n return syncStageFromMode;`)(
   ctx.state, ctx.setScene, ctx.updateMapping);
 
 let pass = 0, fail = 0;

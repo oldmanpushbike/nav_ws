@@ -41,8 +41,10 @@ public:
 
 private:
   void publishOnce();
+  geometry_msgs::msg::TransformStamped lookupPose(const std::string & frame);
 
   std::string map_frame_;
+  std::string odom_frame_;
   std::string body_frame_;
   std::string sensor_frame_;
   double publish_rate_;

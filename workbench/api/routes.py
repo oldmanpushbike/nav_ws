@@ -171,6 +171,15 @@ class Api:
         }
 
     # ── 读 ────────────────────────────────────────────────
+    def scan_grid(self, run_id: str, layers: list[str]) -> Response:
+        ros = self.context.ros
+        if (not run_id or run_id != self.navigate.run_id or
+                self.navigate.controller_mode != "unified_scan" or not self.navigate.active or
+                not self.context.runtime.running("nav") or ros is None or not hasattr(ros, "scan_grid")):
+            return Response.ok(layers={})
+        wanted = sorted(set(layers) & {"scan", "occupied", "inflated"})
+        return Response.ok(layers=ros.scan_grid(run_id, wanted), run_id=run_id)
+
     def cloud(self) -> Response:
         """实时点云的 HTTP 端点，供前端按 2Hz 轮询。
 
@@ -288,20 +297,15 @@ class Api:
 
         if stage == "auto":
             stage = project.stage
+            if stage == "empty":
+                return Response.missing("项目点云")
         if stage not in ("raw", "prepared", "leveled", "bundle"):
             return Response.bad(f"未知阶段: {stage}，应为 raw/prepared/leveled/bundle")
-        if project.legacy and stage != "bundle":
-            return Response.bad("旧格式项目只有打包结果，没有分阶段数据")
+        if project.legacy and stage != project.stage:
+            return Response.bad("旧格式项目没有该阶段的数据")
 
-        directory = project.root if project.legacy else project.dir_for(stage)
-        for name in ("localization.pcd", "prepared.pcd", "scans.pcd"):
-            candidate = directory / name
-            if candidate.is_file():
-                return Response.file(candidate)
-        found = sorted(directory.glob("*.pcd"))
-        if found:
-            return Response.file(found[0])
-        return Response.missing(f"{stage} 阶段的 PCD")
+        candidate = project.stage_pcd(stage)
+        return Response.file(candidate) if candidate else Response.missing(f"{stage} 阶段的 PCD")
 
     def preview(self, relative_file: str, max_points: int = 120000) -> Response:
         """预览任意 PCD：返回抽稀后的点与包围盒，供 3D 显示。
@@ -322,23 +326,36 @@ class Api:
 
         try:
             import numpy as np
-            import open3d as o3d
+            from ..maps.preview import sample_binary_pcd
 
-            cloud = o3d.io.read_point_cloud(str(target))
-            points = np.asarray(cloud.points)
-            if not len(points):
-                return Response.bad("点云为空")
-            finite = np.isfinite(points).all(axis=1)
-            points = points[finite]
-            step = max(1, -(-len(points) // max_points))
-            sampled = points[::step]
+            result = sample_binary_pcd(target, max_points)
+            if result is not None:
+                count, sampled = result
+                bounds = sampled  # Do not scan the full file for spatial extrema.
+                sampled_bounds = count > len(sampled)
+            else:
+                if target.stat().st_size > 256 * 1024 * 1024:
+                    return Response.bad("超大预览需要未压缩 binary PCD，以免加载耗尽内存")
+                import open3d as o3d
+
+                cloud = o3d.io.read_point_cloud(str(target))
+                points = np.asarray(cloud.points)
+                bounds = points[np.isfinite(points).all(axis=1)]
+                count = len(bounds)
+                step = max(1, -(-count // max_points))
+                sampled = bounds[::step]
+                sampled_bounds = False
+            if not len(sampled):
+                return Response.bad("预览没有有效点")
             return Response.ok(
-                file=relative_file,
-                count=int(len(points)),
-                points=np.round(sampled, 3).tolist(),
-                min=np.round(points.min(axis=0), 2).tolist(),
-                max=np.round(points.max(axis=0), 2).tolist(),
+                file=relative_file, count=int(count),
+                points=np.round(sampled.astype(float), 3).tolist(),
+                min=np.round(bounds.astype(float).min(axis=0), 2).tolist(),
+                max=np.round(bounds.astype(float).max(axis=0), 2).tolist(),
+                sampled_bounds=sampled_bounds,
             )
+        except (ValueError, KeyError, IndexError) as exc:
+            return Response.bad(f"无法预览 PCD: {exc}")
         except Exception as exc:  # noqa: BLE001
             return Response.server_error(f"读取点云失败: {exc}")
 
@@ -444,9 +461,12 @@ class Api:
         maps_root = Path(getattr(self.projects, "maps_root", "."))
         if maps_root.is_dir():
             for pcd in maps_root.rglob("*.pcd"):
+                relative = pcd.relative_to(maps_root)
+                if any(part.startswith(".") for part in relative.parts):
+                    continue
                 try:
-                    if pcd.stat().st_size and ".workbench" not in pcd.parts:
-                        files.append(str(pcd.relative_to(maps_root)))
+                    if pcd.stat().st_size:
+                        files.append(str(relative))
                 except OSError:
                     continue
         files.sort()
@@ -809,7 +829,9 @@ class Api:
         return _from_task(result)
 
     def _nav_execute(self, data: dict) -> Response:
-        if any(key in data for key in ("server_id", "run_id", "goal_revision")):
+        motion_interface = getattr(self.context.ros, "motion_interface", "")
+        real_motion = isinstance(motion_interface, str) and bool(motion_interface)
+        if real_motion or any(key in data for key in ("server_id", "run_id", "goal_revision")):
             if (data.get("server_id") != self.lifecycle.server_id or
                     data.get("run_id") != self.navigate.run_id or
                     data.get("goal_revision") != self.navigate._goal_revision):

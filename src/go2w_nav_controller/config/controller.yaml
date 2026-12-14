@@ -9,6 +9,7 @@
 
     # 朝向误差超过该值先原地转（rad，0.8 ≈ 46°）
     heading_error_threshold: 0.8
+    heading_resume_threshold: 0.45 # 转到约 26° 内再恢复平移，避免反复切换
 
     kp_pos: 0.8
     kp_yaw: 1.5

@@ -15,6 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from workbench.maps.project import ProjectStore, slugify
 
 
+def complete_bundle(directory):
+    (directory / "localization.pcd").write_bytes(b"dummy")
+    (directory / "bundle.json").write_text('{"robot_radius": 0.25}')
+    nav = directory / "navigation"
+    nav.mkdir()
+    for name in ("meta.yaml", "octomap_msg.npz", "layers.npz"):
+        (nav / name).touch()
+
+
 class SlugTests(unittest.TestCase):
     def test_keeps_chinese_and_strips_junk(self):
         self.assertEqual(slugify("门厅"), "门厅")
@@ -54,6 +63,7 @@ class CreateProjectTests(unittest.TestCase):
 
     def test_project_json_round_trip(self):
         project = self.store.create("实验室")
+        (project.prepared_dir / "prepared.pcd").write_bytes(b"dummy")
         project.mark_stage("prepared", voxel=0.05)
 
         again = self.store.get(project.root.name)
@@ -85,7 +95,7 @@ class LegacyCompatTests(unittest.TestCase):
         return directory
 
     def test_legacy_dirs_are_listed_readonly(self):
-        self._make_legacy("bundle_20261113_161758_537643")
+        complete_bundle(self._make_legacy("bundle_20261113_161758_537643"))
         items = self.store.list()
         self.assertEqual(len(items), 1)
         self.assertTrue(items[0]["legacy"])
@@ -169,9 +179,47 @@ class ReadinessTests(unittest.TestCase):
         project = self.store.create("门厅")
         self.assertFalse(project.is_ready_for_nav())
 
-        (project.bundle_dir / "localization.pcd").write_bytes(b"dummy")
+        complete_bundle(project.bundle_dir)
         project.mark_stage("bundle")
         self.assertTrue(project.is_ready_for_nav())
+
+    def test_directory_rename_keeps_identity_and_updates_display_name(self):
+        project = self.store.create("原名")
+        old = self.store.list()[0]
+        folder = project.root.rename(self.root / "2026-12-09_4楼")
+        current = self.store.list()[0]
+        self.assertEqual(current["directory_id"], old["directory_id"])
+        self.assertEqual((current["name"], current["folder"]), ("4楼", folder.name))
+        self.assertEqual(self.store.get(folder.name).name, "4楼")
+        self.assertEqual(self.store.get("4楼").root, folder)
+        folder.rename(self.root / "手动改名")
+        self.assertEqual(self.store.list()[0]["name"], "手动改名")
+
+    def test_rolls_back_to_last_available_product_without_rewriting_metadata(self):
+        project = self.store.create("3楼")
+        raw = project.raw_dir / "scans.pcd"
+        raw.write_bytes(b"raw")
+        prepared = project.prepared_dir / "prepared.pcd"
+        prepared.write_bytes(b"prepared")
+        project.mark_stage("prepared")
+        renamed = prepared.rename(project.prepared_dir / "外部改名.pcd")
+        preview = self.store.list()[0]["preview_files"]["prepared"]
+        self.assertEqual(preview["file"], "02_prepared/外部改名.pcd")
+        renamed.unlink()
+        self.assertEqual(self.store.list()[0]["stage"], "raw")
+        self.assertEqual(json.loads(project.project_file.read_text())["stage"], "prepared")
+        raw.unlink()
+        self.assertEqual(self.store.list()[0]["stage"], "empty")
+
+    def test_incomplete_bundle_falls_back_to_leveled(self):
+        project = self.store.create("楼道")
+        (project.leveled_dir / "localization.pcd").write_bytes(b"leveled")
+        complete_bundle(project.bundle_dir)
+        self.assertTrue(self.store.list()[0]["nav_ready"])
+        (project.bundle_dir / "navigation" / "layers.npz").unlink()
+        current = self.store.list()[0]
+        self.assertFalse(current["nav_ready"])
+        self.assertEqual(current["stage"], "leveled")
 
     def test_missing_project_raises(self):
         with self.assertRaises(KeyError):

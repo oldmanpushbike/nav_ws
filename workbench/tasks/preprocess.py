@@ -12,12 +12,11 @@
 
 from __future__ import annotations
 
-import json
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from .base import Task, TaskContext, TaskError, TaskResult
@@ -28,11 +27,19 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 
-def _atomic_copy(source: Path, target: Path) -> None:
-    """取消发生在复制中途时，不破坏上一次已完成的产物。"""
-    temporary = target.with_name(target.name + ".pending")
-    shutil.copy2(source, temporary)
-    temporary.replace(target)
+def _stage_workspace(stage_dir: Path) -> TemporaryDirectory:
+    """Write beside the final files so publishing needs only renames, not copies."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    return TemporaryDirectory(prefix=".processing-", dir=stage_dir.resolve())
+
+
+def _publish_pcd(scratch: Path, target: Path) -> None:
+    produced = scratch / "localization.pcd"
+    manifest = scratch / "processing.json"
+    if not all(path.is_file() and path.stat().st_size for path in (produced, manifest)):
+        raise ValueError("处理任务没有生成完整的点云和处理清单")
+    manifest.replace(target.with_name("processing.json"))
+    produced.replace(target)
 
 
 def _ground_module():
@@ -75,37 +82,40 @@ class PreprocessTask:
             return TaskResult.failure("旧格式地图包只读，不能继续处理")
 
         if source is None:
-            raw = sorted(project.raw_dir.glob("*.pcd"))
-            if not raw:
+            source_path = project.stage_pcd("raw")
+            if source_path is None:
                 return TaskResult.failure("01_raw 里没有 PCD，请先完成建图")
-            source_path = raw[0]
         else:
             source_path = Path(source)
-        if not source_path.is_absolute():
-            source_path = project.root / source_path
+            if not source_path.is_absolute():
+                source_path = project.root / source_path
         if not source_path.is_file():
             return TaskResult.failure(f"找不到源文件: {source_path}")
         if not (0.01 <= voxel <= 0.5):
             return TaskResult.failure(f"下采样尺寸应在 0.01~0.5 米之间，收到 {voxel}")
 
         target = project.prepared_dir / "prepared.pcd"
-        proc = subprocess.run(
-            [sys.executable, str(_SCRIPTS / "workbench_process.py"),
-             str(source_path), str(voxel)],
-            capture_output=True, text=True, timeout=timeout,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-            return TaskResult.failure(
-                "PCD 处理失败" + (f": {detail[-1]}" if detail else "，请查看日志"))
-
-        produced = _find_latest_pcd(_WS_ROOT / "maps", since=source_path)
-        if produced is None:
-            return TaskResult.failure("处理完成但没有找到输出文件")
-        _atomic_copy(produced, target)
+        try:
+            with _stage_workspace(project.prepared_dir) as scratch:
+                proc = subprocess.run(
+                    [sys.executable, str(_SCRIPTS / "workbench_process.py"),
+                     str(source_path), str(voxel), "--output-dir", scratch],
+                    capture_output=True, text=True, timeout=timeout,
+                )
+                if proc.returncode == -9:
+                    return TaskResult.failure("PCD 处理进程被系统终止（可能内存不足），原始文件已保留")
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    return TaskResult.failure(
+                        "PCD 处理失败" + (f": {detail[-1]}" if detail else "，请查看日志"))
+                _publish_pcd(Path(scratch), target)
+        except subprocess.TimeoutExpired:
+            return TaskResult.failure("PCD 处理超时，原始文件已保留")
+        except (OSError, ValueError) as exc:
+            return TaskResult.failure(f"PCD 处理失败: {exc}")
 
         project.mark_stage("prepared", source=source_path.name, voxel=voxel,
-                           output=target.name)
+                           output=target.name, processing_order="filter_then_voxel")
         return TaskResult.success("预处理完成", file=str(target), voxel=voxel)
 
     # ── 地面 ──────────────────────────────────────────────
@@ -154,20 +164,14 @@ class PreprocessTask:
             return TaskResult.failure(
                 f"候选编号超出范围（共 {len(raw)} 个），请重新识别地面")
 
+        target = project.leveled_dir / "localization.pcd"
         try:
-            # level() 返回 maps 下的相对路径，指向 leveled_* 目录里的 PCD
-            produced = Path(_WS_ROOT / "maps" / _ground_module().level(
-                pcd, raw[candidate_index], project.root.parent))
+            with _stage_workspace(project.leveled_dir) as scratch:
+                _ground_module().level(pcd, raw[candidate_index], project.root.parent.resolve(),
+                                       output_dir=Path(scratch))
+                _publish_pcd(Path(scratch), target)
         except Exception as exc:              # noqa: BLE001
             return TaskResult.failure(f"找平失败: {exc}")
-
-        if not produced.is_file():
-            return TaskResult.failure(f"找平后没有生成文件: {produced}")
-        target = project.leveled_dir / "localization.pcd"
-        _atomic_copy(produced, target)
-        transform_file = produced.parent / "processing.json"
-        if transform_file.is_file():
-            _atomic_copy(transform_file, project.leveled_dir / "processing.json")
 
         candidate = raw[candidate_index]
         project.mark_stage("leveled", ground_height=float(candidate["height"]),
@@ -189,22 +193,6 @@ class PreprocessTask:
         return None
 
 
-def _find_latest_pcd(root: Path, since: Path) -> Path | None:
-    """预处理脚本会输出到 maps/prepared_* 或类似目录，取最新的一个。"""
-    if not root.is_dir():
-        return None
-    baseline = since.stat().st_mtime if since.is_file() else 0.0
-    newest: tuple[float, Path] | None = None
-    for directory in root.iterdir():
-        if not directory.is_dir():
-            continue
-        for pcd in directory.glob("*.pcd"):
-            mtime = pcd.stat().st_mtime
-            if mtime >= baseline and (newest is None or mtime > newest[0]):
-                newest = (mtime, pcd)
-    return newest[1] if newest else None
-
-
 class PackageTask:
     """把找平后的点云打成导航包（定位图 + OctoMap + 规划层）。"""
 
@@ -220,32 +208,27 @@ class PackageTask:
         if not (0.2 <= robot_radius <= 1.5):
             return TaskResult.failure(f"车体半径应在 0.2~1.5 米之间，收到 {robot_radius}")
 
-        source = project.leveled_dir / "localization.pcd"
-        if not source.is_file():
+        source = project.stage_pcd("leveled")
+        if source is None:
             return TaskResult.failure("请先完成地面找平（03_leveled 为空）")
 
-        command = [
-            sys.executable, str(_SCRIPTS / "workbench_package.py"),
-            str(source),
-            "--resolution", str(resolution),
-            "--radius", str(robot_radius),
-        ]
         try:
-            proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            with _stage_workspace(project.bundle_dir) as scratch:
+                proc = subprocess.run(
+                    [sys.executable, str(_SCRIPTS / "workbench_package.py"), str(source),
+                     "--resolution", str(resolution), "--radius", str(robot_radius),
+                     "--output-dir", scratch], capture_output=True, text=True, timeout=timeout,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    hint = "（车体半径应包含实际余量）"
+                    return TaskResult.failure(
+                        "生成地图包失败" + (f": {detail[-1]}" if detail else "") + hint)
+                _publish_bundle(Path(scratch), project.bundle_dir)
         except subprocess.TimeoutExpired:
             return TaskResult.failure("打包超时，请检查日志")
-
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-            hint = "（车体半径应包含实际余量）"
-            return TaskResult.failure(
-                "生成地图包失败" + (f": {detail[-1]}" if detail else "") + hint)
-
-        # 打包脚本输出到 bundle_* 目录，搬进项目的 04_bundle
-        produced = _find_bundle_dir(project.root.parent, since=source)
-        if produced is None:
-            return TaskResult.failure("打包完成但没有找到输出目录")
-        _merge_tree(produced, project.bundle_dir)
+        except (OSError, ValueError) as exc:
+            return TaskResult.failure(f"生成地图包失败: {exc}")
 
         project.mark_stage("bundle", resolution=resolution,
                            robot_radius=robot_radius)
@@ -256,27 +239,19 @@ class PackageTask:
         )
 
 
-def _find_bundle_dir(root: Path, since: Path) -> Path | None:
-    baseline = since.stat().st_mtime if since.is_file() else 0.0
-    newest: tuple[float, Path] | None = None
-    for directory in root.iterdir():
-        if not directory.is_dir() or not directory.name.startswith("bundle_"):
+def _publish_bundle(source: Path, target: Path) -> None:
+    """更新产物但保留点位；清单最后发布，避免轮询读到混合地图包。"""
+    required = ("bundle.json", "localization.pcd", "map.bt", "occupied_preview.npz",
+                "navigation/meta.yaml", "navigation/octomap_msg.npz", "navigation/layers.npz")
+    if not all((source / name).is_file() and (source / name).stat().st_size for name in required):
+        raise ValueError("本次任务没有生成完整的导航地图包")
+    manifest = target / "bundle.json"
+    manifest.unlink(missing_ok=True)
+    for item in list(source.rglob("*")):
+        relative = item.relative_to(source)
+        if relative.parts[0] in ("bundle.json", "poses.json") or not item.is_file():
             continue
-        marker = directory / "localization.pcd"
-        if not marker.is_file():
-            continue
-        mtime = marker.stat().st_mtime
-        if mtime >= baseline and (newest is None or mtime > newest[0]):
-            newest = (mtime, directory)
-    return newest[1] if newest else None
-
-
-def _merge_tree(source: Path, target: Path) -> None:
-    """把打包产物搬进项目目录。目标已存在时不覆盖非空文件。"""
-    target.mkdir(parents=True, exist_ok=True)
-    for item in source.iterdir():
-        destination = target / item.name
-        if item.is_dir():
-            _merge_tree(item, destination)
-        elif not destination.exists():
-            _atomic_copy(item, destination)
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        item.replace(destination)
+    (source / "bundle.json").replace(manifest)

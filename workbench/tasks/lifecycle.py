@@ -176,8 +176,12 @@ class Lifecycle:
             execution = 'finished'
         elif mode in ('track', 'rotate', 'manual'):
             execution = 'disabled' if bridge.get('fresh') and bridge.get('enabled') is False else 'moving'
+        elif mode == 'waiting_segment' and self.navigate._executing:
+            execution = 'waiting_segment'
         elif self.navigate._executing:
-            execution = 'requested' if mode else 'unknown'
+            motion = snapshot.get('motion_test') or {}
+            execution = ('test_ended' if motion.get('configured') and not motion.get('active')
+                         else 'requested' if mode else 'unknown')
         elif mode in ('idle', 'blocked'):
             execution = 'idle'
         else:
@@ -208,10 +212,13 @@ class Lifecycle:
                 },
                 'navigation': {
                     'started': self.navigate.active, 'process_running': nav_alive,
+                    'plan': self.navigate.plan_status(snapshot, nav_alive=nav_alive, closing=shutting),
                     'state': 'stopping' if shutting else 'failed' if self.navigate.active and not nav_alive
                              else execution if nav_alive else 'stopped',
                     'execution_state': execution, 'execution_requested': self.navigate._executing,
                     'controller_mode': self.navigate.controller_mode, 'run_id': self.navigate.run_id,
+                    'robot_radius': self.navigate.robot_radius if nav_alive else None,
+                    'motion_test': deepcopy(snapshot.get('motion_test') or {}),
                     'goal': deepcopy(self.navigate.goal), 'goal_revision': self.navigate._goal_revision,
                     'stopped': self.navigate._stopped, 'readiness': readiness,
                 },

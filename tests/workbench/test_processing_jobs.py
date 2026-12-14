@@ -42,18 +42,24 @@ class ProcessingJobsTests(unittest.TestCase):
         self.assertIn('中止', results[0]['error'])
         self.assertIsNotNone(processes[0].poll())
 
-    def test_interrupted_copy_keeps_previous_artifact(self):
-        from workbench.tasks.preprocess import _atomic_copy
+    def test_failed_preprocessing_keeps_previous_artifact(self):
+        from workbench.maps.project import ProjectStore
+        from workbench.tasks.preprocess import PreprocessTask
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / 'prepared.pcd'
+            project = ProjectStore(Path(directory)).create('大厅')
+            (project.raw_dir / 'scans.pcd').write_text('raw')
+            target = project.prepared_dir / 'prepared.pcd'
             target.write_text('previous-complete-cloud')
-            def interrupted(source, temporary):
-                temporary.write_text('partial')
-                raise OSError('cancelled')
-            with patch('workbench.tasks.preprocess.shutil.copy2', side_effect=interrupted):
-                with self.assertRaises(OSError):
-                    _atomic_copy(Path(directory) / 'source.pcd', target)
+
+            def interrupted(command, **kwargs):
+                staging = Path(command[command.index('--output-dir') + 1])
+                (staging / 'localization.pcd').write_text('partial')
+                raise subprocess.TimeoutExpired(command, 1)
+
+            with patch('workbench.tasks.preprocess.subprocess.run', side_effect=interrupted):
+                self.assertFalse(PreprocessTask(None).run(project).ok)
             self.assertEqual(target.read_text(), 'previous-complete-cloud')
+            self.assertEqual(list(project.prepared_dir.iterdir()), [target])
 
     def test_project_summary_has_stable_folder(self):
         from workbench.maps.project import ProjectStore

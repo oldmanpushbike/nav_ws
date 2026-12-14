@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import gzip
+import ipaddress
 import json
 import threading
 import time
@@ -55,7 +57,8 @@ class WorkbenchServer:
     """把 Api 跑在一个独立端口上。"""
 
     def __init__(self, api: Api, *, static_dir: Path | None = None,
-                 host: str = "0.0.0.0", port: int = 8091):
+                 host: str = "0.0.0.0", port: int = 8091,
+                 trusted_network: ipaddress.IPv4Network | None = None):
         self.api = api
         self.processing = ProcessingJobs()
         if hasattr(api, "lifecycle"):
@@ -63,6 +66,7 @@ class WorkbenchServer:
         self.static_dir = Path(static_dir) if static_dir else None
         self.host = host
         self.port = port
+        self.trusted_network = trusted_network
         # 固定部分 + 启动时的网卡快照；真正的检查见 Handler._host_allowed
         self.static_hosts = build_allowed_hosts(host)
         self.wildcard = host in ("0.0.0.0", "::", "")
@@ -111,6 +115,9 @@ class WorkbenchServer:
             # 供前端 3D 视图读取静态地图，避免 385k 点走 rosbridge
             project_name = (query.get("project") or [""])[0]
             return self._serve_map_pcd(project_name)
+        if path in ("/api/scan-grid", "/api/scan-grid/"):
+            return self.api.scan_grid((query.get("run_id") or [""])[0],
+                                      (query.get("layers") or [""])[0].split(","))
         if path in ("/api/cloud", "/api/cloud/"):
             return self.api.cloud()
         if path in ("/api/preview", "/api/preview/"):
@@ -198,6 +205,18 @@ def _make_handler(server: WorkbenchServer):
                 return True
             return False
 
+        def _peer_allowed(self) -> bool:
+            if server.trusted_network is None or ipaddress.ip_address(self.client_address[0]) in server.trusted_network:
+                return True
+            self.close_connection = True
+            if self.command == "HEAD":
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send(Response(403, {"ok": False, "error": "请从同一可信热点访问工作台"}))
+            return False
+
         def _reject_host(self) -> None:
             host = urlparse("http://" + (self.headers.get("Host") or "")).hostname
             self._send(Response(403, {
@@ -208,8 +227,19 @@ def _make_handler(server: WorkbenchServer):
 
         def _send(self, response: Response) -> None:
             body = response.body()
+            preview = urlparse(self.path).path.rstrip("/") == "/api/preview"
+            # Browsers normally advertise plain `gzip`. An explicit quality
+            # can be omitted here; uncompressed is always a valid fallback.
+            accept = self.headers.get("Accept-Encoding", "").lower().split(",")
+            compressed = preview and len(body) >= 32768 and "gzip" in [part.strip() for part in accept]
+            if compressed:
+                body = gzip.compress(body, compresslevel=3)
             self.send_response(response.status)
             self.send_header("Content-Type", response.content_type)
+            if preview:
+                self.send_header("Vary", "Accept-Encoding")
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -243,6 +273,8 @@ def _make_handler(server: WorkbenchServer):
             """HEAD 只回响应头，便于排查缓存与类型问题。"""
             if not self._host_allowed():
                 return self._reject_host()
+            if not self._peer_allowed():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             if path.startswith("/api/"):
@@ -266,6 +298,8 @@ def _make_handler(server: WorkbenchServer):
         def do_GET(self):                   # noqa: N802 - 基类命名
             if not self._host_allowed():
                 return self._reject_host()
+            if not self._peer_allowed():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             if path.startswith("/api/"):
@@ -277,6 +311,8 @@ def _make_handler(server: WorkbenchServer):
         def do_POST(self):                  # noqa: N802
             if not self._host_allowed():
                 return self._reject_host()
+            if not self._peer_allowed():
+                return
             # Host 白名单不等于 CSRF 防护：浏览器跨站请求也会带合法 Host。
             origin = self.headers.get("Origin")
             if origin and origin not in (

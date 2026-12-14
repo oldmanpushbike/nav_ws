@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "geometry_msgs/msg/point_stamped.hpp"
+#include "geometry_msgs/msg/pose_array.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/path.hpp"
 #include "jie_map_msgs/srv/export_navigation_snapshot.hpp"
@@ -200,6 +201,9 @@ public:
     goal_pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
       goal_pose_topic, rclcpp::QoS(1).transient_local().reliable(),
       std::bind(&JiePathNode::onGoalPose, this, std::placeholders::_1));
+    workbench_plan_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
+      "/workbench/plan_request", rclcpp::QoS(10).reliable(),
+      std::bind(&JiePathNode::onWorkbenchPlan, this, std::placeholders::_1));
     external_preblocked_sub_ = create_subscription<visualization_msgs::msg::Marker>(
       external_preblocked_marker_topic, rclcpp::QoS(1).transient_local().reliable(),
       std::bind(&JiePathNode::onExternalPreblockedMarker, this, std::placeholders::_1));
@@ -468,6 +472,25 @@ private:
     octomap_pub_->publish(msg);
   }
 
+  void onWorkbenchPlan(const geometry_msgs::msg::PoseArray::SharedPtr msg)
+  {
+    // One DDS sample per goal: callbacks on separate topics have no global ordering.
+    // Keep the legacy start/goal topics for other clients.
+    if (msg->poses.size() != 2 || msg->header.frame_id != get_parameter("frame_id").as_string()) {
+      RCLCPP_WARN(get_logger(), "Expected a workbench request with start and goal in the map frame");
+      return;
+    }
+    start_point_.header = goal_point_.header = goal_pose_.header = msg->header;
+    start_point_.point = msg->poses[0].position;
+    goal_point_.point = msg->poses[1].position;
+    goal_pose_.pose = msg->poses[1];
+    has_start_ = has_goal_ = has_goal_pose_ = true;
+    RCLCPP_INFO(get_logger(), "Workbench plan: [%.3f, %.3f, %.3f] -> [%.3f, %.3f, %.3f]",
+      start_point_.point.x, start_point_.point.y, start_point_.point.z,
+      goal_point_.point.x, goal_point_.point.y, goal_point_.point.z);
+    tryPlan(true);
+  }
+
   void onStart(const geometry_msgs::msg::PointStamped::SharedPtr msg)
   {
     start_point_ = *msg;
@@ -516,7 +539,7 @@ private:
     tryPlan();
   }
 
-  void tryPlan()
+  void tryPlan(bool report_empty = false)
   {
     if (!map_ready_ || !has_start_ || !has_goal_ || planning_in_progress_) {
       return;
@@ -529,11 +552,14 @@ private:
     if (replan_pending_) {
       // 规划期间起点或目标已更新，立即用最新数据重算一次
       replan_pending_ = false;
-      tryPlan();
+      tryPlan(report_empty);
       return;
     }
     if (!ok) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "A* planning failed.");
+      if (report_empty) {
+        clearNavigationStateAndPublish(goal_point_.header.frame_id);
+      }
     } else {
       last_success_seq_ = plan_seq_;
     }
@@ -1618,6 +1644,7 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr start_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr goal_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pose_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr workbench_plan_sub_;
   rclcpp::Subscription<visualization_msgs::msg::Marker>::SharedPtr external_preblocked_sub_;
   rclcpp::Subscription<visualization_msgs::msg::Marker>::SharedPtr edited_occupied_sub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;

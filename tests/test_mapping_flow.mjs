@@ -19,6 +19,7 @@ const context = vm.createContext({
   state, api: { request: () => new Promise((resolve) => {
     resolveCloud = (data) => resolve({ ...data, points: [[0, 0, 0]] });
   }) }, $: element, groundCandidates: [],
+  projectCache: [], findProject: () => undefined,
   AbortController, setTimeout, clearTimeout,
   view3d: {
     setStaticCloud: (cloud) => calls.push(['cloud', cloud]),

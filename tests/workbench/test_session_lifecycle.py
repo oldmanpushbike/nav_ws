@@ -36,7 +36,10 @@ class SessionLifecycleTests(unittest.TestCase):
         response = self.api.dispatch('start_nav', {'project': self.project.root.name})
         self.assertEqual(response.status, 200, response.payload)
         args = self.runtime.spawn.call_args.args[1]
-        self.assertIn('package_path:=' + str(self.project.bundle_dir), args)
+        self.assertIn('package_path:=' + str(self.project.bundle_dir / 'navigation'), args)
+        self.assertIn('radius:=0.42', args)
+        self.assertEqual(response.payload['robot_radius'], 0.42)
+        self.assertEqual(self.api.status().payload['session']['navigation']['robot_radius'], 0.42)
 
     def join_shutdown(self):
         self.api.lifecycle._thread.join(3)

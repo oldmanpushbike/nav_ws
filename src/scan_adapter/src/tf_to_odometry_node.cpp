@@ -3,6 +3,8 @@
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "tf2/exceptions.h"
+#include "tf2/LinearMath/Transform.hpp"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace scan_adapter
 {
@@ -11,6 +13,7 @@ TfToOdometryNode::TfToOdometryNode()
 : Node("tf_to_odometry_node")
 {
   map_frame_ = declare_parameter<std::string>("map_frame", "map");
+  odom_frame_ = declare_parameter<std::string>("tracking_odom_frame", "");
   body_frame_ = declare_parameter<std::string>("body_frame", "body");
   sensor_frame_ = declare_parameter<std::string>("sensor_frame", "livox_frame");
   publish_rate_ = declare_parameter<double>("publish_rate", 50.0);
@@ -37,12 +40,33 @@ TfToOdometryNode::TfToOdometryNode()
     publish_rate_);
 }
 
+geometry_msgs::msg::TransformStamped TfToOdometryNode::lookupPose(const std::string & frame)
+{
+  if (odom_frame_.empty()) {
+    return tf_buffer_->lookupTransform(map_frame_, frame, tf2::TimePointZero);
+  }
+  const auto map_odom = tf_buffer_->lookupTransform(map_frame_, odom_frame_, tf2::TimePointZero);
+  const auto odom_body = tf_buffer_->lookupTransform(odom_frame_, frame, tf2::TimePointZero);
+  const auto stamp = now();
+  const auto odom_age = (stamp - rclcpp::Time(odom_body.header.stamp)).seconds();
+  const auto map_age = (stamp - rclcpp::Time(map_odom.header.stamp)).seconds();
+  if (odom_age < -0.05 || odom_age > 0.30 || map_age < -0.05 || map_age > 2.5) {
+    throw tf2::ExtrapolationException("odometry or localization transform has expired");
+  }
+  tf2::Transform map_to_odom, odom_to_body;
+  tf2::fromMsg(map_odom.transform, map_to_odom);
+  tf2::fromMsg(odom_body.transform, odom_to_body);
+  auto out = odom_body;
+  out.header.frame_id = map_frame_;
+  out.transform = tf2::toMsg(map_to_odom * odom_to_body);
+  return out;
+}
+
 void TfToOdometryNode::publishOnce()
 {
   // Body pose
   try {
-    const auto tf = tf_buffer_->lookupTransform(
-      map_frame_, body_frame_, tf2::TimePointZero, tf2::durationFromSec(0.05));
+    const auto tf = lookupPose(body_frame_);
     nav_msgs::msg::Odometry msg;
     transformToOdometry(tf, body_frame_, msg);
     body_pub_->publish(msg);
@@ -61,8 +85,7 @@ void TfToOdometryNode::publishOnce()
 
   // Sensor pose
   try {
-    const auto tf = tf_buffer_->lookupTransform(
-      map_frame_, sensor_frame_, tf2::TimePointZero, tf2::durationFromSec(0.05));
+    const auto tf = lookupPose(sensor_frame_);
     nav_msgs::msg::Odometry msg;
     transformToOdometry(tf, sensor_frame_, msg);
     sensor_pub_->publish(msg);

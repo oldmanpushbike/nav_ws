@@ -379,6 +379,11 @@ class NavigateReadinessTests(unittest.TestCase):
         self.store = ProjectStore(self.root)
         self.project = self.store.create("项目")
         (self.project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        (self.project.bundle_dir / "bundle.json").write_text('{"robot_radius": 0.25}')
+        nav = self.project.bundle_dir / "navigation"
+        nav.mkdir()
+        for name in ("meta.yaml", "octomap_msg.npz", "layers.npz"):
+            (nav / name).touch()
         self.project.mark_stage("bundle")
 
     def tearDown(self):
@@ -394,6 +399,26 @@ class NavigateReadinessTests(unittest.TestCase):
         empty = self.store.create("未打包")
         task = NavigateTask(make_context())
         self.assertFalse(task.start(project=empty).ok)
+
+    def test_missing_navigation_package_does_not_spawn(self):
+        (self.project.bundle_dir / "navigation" / "meta.yaml").unlink()
+        runtime = FakeRuntime()
+        task = NavigateTask(make_context(runtime=runtime))
+        self.assertIn("找不到完整的导航地图包", task.start(project=self.project).message)
+        self.assertEqual(runtime.spawned, [])
+
+    def test_invalid_navigation_radius_never_falls_back(self):
+        manifest = self.project.bundle_dir / "bundle.json"
+        manifest.unlink()
+        for content in (None, '{}', '{"robot_radius": true}', '{"robot_radius": 0.1}',
+                        '{"robot_radius": NaN}', '{"robot_radius": "0.25"}'):
+            with self.subTest(content=content):
+                if content is not None:
+                    manifest.write_text(content)
+                runtime = FakeRuntime()
+                task = NavigateTask(make_context(runtime=runtime))
+                self.assertIn("规划半径", task.start(project=self.project).message)
+                self.assertEqual(runtime.spawned, [])
 
     def test_start_spawns_nav(self):
         runtime = FakeRuntime()
@@ -451,6 +476,37 @@ class NavigateReadinessTests(unittest.TestCase):
         state = task.readiness(self._status())
         self.assertTrue(state["ready"], state["reasons"])
 
+    def test_shared_plan_lifecycle(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3)
+        def plan(status):
+            return task.plan_status(status, nav_alive=True, closing=False)
+        self.assertEqual(plan(self._status(count=0))["state"], "failed")
+        self.assertIn("同一个栅格", plan(self._status(count=1))["reason"])
+        waiting = self._status()
+        waiting.pop("path")
+        self.assertEqual(plan(waiting)["state"], "planning")
+        self.assertEqual(plan(self._status(age=1))["state"], "ready")
+        self.assertEqual(plan(self._status(age=4, fresh=False))["state"], "expired")
+        self.assertTrue(plan(self._status(age=4, fresh=False))["preview"])
+        task._goal_requested_at -= 20
+        self.assertEqual(plan(self._status(count=0))["state"], "failed")
+        self.assertFalse(task.readiness(self._status(age=1))["ready"], "late paths cannot execute")
+        task.stop()
+        self.assertEqual(plan(self._status(age=1))["state"], "cancelled")
+        self.assertFalse(plan(self._status(age=1))["preview"])
+
+    def test_path_must_match_goal_heading(self):
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
+        task.start(project=self.project)
+        task.set_goal(1, 2, 0.3, 1.2)
+        status = self._status()
+        status["path"].update(last_point=[1, 2, 0.3], last_yaw=0.0)
+        self.assertFalse(task.readiness(status)["ready"])
+        status["path"]["last_yaw"] = 1.2
+        self.assertTrue(task.readiness(status)["ready"])
+
     def test_execute_blocked_when_not_ready(self):
         task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"})))
         task.start(project=self.project)
@@ -458,6 +514,48 @@ class NavigateReadinessTests(unittest.TestCase):
         result = task.execute(self._status(accepted=False))
         self.assertFalse(result.ok)
         self.assertIn("不能执行", result.message)
+
+    def test_scan_reference_is_retained_but_local_readiness_is_independent(self):
+        ros = FakeRos()
+        ros.scan_drive = True
+        ros.set_direct_drive = lambda direct: None
+        ros.motion_blockers = lambda: []
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"}), ros=ros))
+        self.assertTrue(task.start(project=self.project, controller_mode="unified_scan").ok)
+        self.assertTrue(task.set_goal(1, 2, 0.3).ok)
+        old = self._status(age=300, fresh=False)
+        task._goal_requested_at -= 301
+        self.assertEqual(task.plan_status(old, nav_alive=True, closing=False)["state"], "ready")
+        self.assertTrue(task.readiness(old)["ready"])
+        ros.motion_blockers = lambda: ["等待 SCAN 更新局部轨迹"]
+        result = task.readiness(old)
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["reasons"], ["等待 SCAN 更新局部轨迹"])
+        self.assertEqual(task.plan_status(old, nav_alive=True, closing=False)["state"], "ready")
+
+    def test_continuous_direct_opts_out_of_scan_without_low_speed_mode(self):
+        ros = FakeRos()
+        ros.scan_drive = True
+        ros.motion_interface = "test0"
+        modes = []
+        ros.set_direct_drive = modes.append
+        runtime = FakeRuntime(running={"fastlio"})
+        task = NavigateTask(make_context(runtime=runtime, ros=ros))
+        self.assertTrue(task.start(project=self.project, controller_mode="unified_direct").ok)
+        self.assertEqual(modes, [True])
+        self.assertEqual(task.controller_mode, "unified")
+        self.assertIn("direct_drive:=true", runtime.spawned[0][1])
+        self.assertIn("max_vx:=0.35", runtime.spawned[1][1])
+        self.assertIn("start_enabled:=false", runtime.spawned[1][1])
+        self.assertNotIn("motion_test:=true", runtime.spawned[0][1])
+
+    def test_scan_preview_never_enables_motion(self):
+        ros = FakeRos()
+        task = NavigateTask(make_context(runtime=FakeRuntime(running={"fastlio"}), ros=ros))
+        task.start(project=self.project, controller_mode="unified_scan")
+        self.assertTrue(task.set_goal(1, 2, 0.3).ok)
+        self.assertIn("仅供预览", task.execute(self._status()).message)
+        self.assertNotIn("nav_execute", ros.actions)
 
     def test_execute_sends_action(self):
         ros = FakeRos()

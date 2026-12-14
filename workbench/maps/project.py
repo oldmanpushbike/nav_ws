@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 STAGE_ORDER = ("raw", "prepared", "leveled", "bundle")
+_STAGE_PCD = dict(zip(STAGE_ORDER, ("scans.pcd", "prepared.pcd", "localization.pcd", "localization.pcd")))
 
 #: 旧工作台留下的平铺目录前缀
 LEGACY_PREFIXES = ("bundle_", "leveled_", "prepared_", "fastlio_")
@@ -31,6 +32,7 @@ LEGACY_PREFIXES = ("bundle_", "leveled_", "prepared_", "fastlio_")
 DEFAULT_RADAR_HEIGHT = 0.35
 
 _SAFE_NAME = re.compile(r"[^\w\u4e00-\u9fff\-]+")
+_FOLDER_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}[_ -]+(?=\S)")
 
 
 def _stamp() -> str:
@@ -81,6 +83,30 @@ class Project:
         return self.root / "04_bundle"
 
     @property
+    def navigation_bundle_dir(self) -> Path:
+        return self.root if self.legacy else self.bundle_dir
+
+    def navigation_radius(self) -> float:
+        """Read the radius used to build this bundle; never guess for a saved map."""
+        manifest = self.navigation_bundle_dir / "bundle.json"
+        try:
+            radius = json.loads(manifest.read_text(encoding="utf-8"))["robot_radius"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError("地图包缺少有效的规划半径，请按确认的安全半径重新打包") from exc
+        if type(radius) not in (int, float) or not 0.2 <= radius <= 1.5:
+            raise ValueError("地图包规划半径无效（应为 0.2–1.5 米），请重新打包")
+        return float(radius)
+
+    def navigation_package(self) -> Path | None:
+        """Return the directory understood by map_package_manager, not the PCD bundle."""
+        bundle = self.navigation_bundle_dir
+        for directory in (bundle / "navigation", bundle):
+            if all((directory / name).is_file()
+                   for name in ("meta.yaml", "octomap_msg.npz", "layers.npz")):
+                return directory
+        return None
+
+    @property
     def poses_file(self) -> Path:
         """点位文件位置。旧格式项目存在自己的根目录，不新建阶段目录。"""
         if self.legacy:
@@ -101,22 +127,63 @@ class Project:
         """可用于定位/导航的 PCD。优先 bundle，其次 leveled。"""
         if self.legacy:
             candidate = self.root / "localization.pcd"
-            if candidate.is_file():
-                return candidate
-            # 旧 prepared_/leveled_ 目录里通常就叫 localization.pcd
-            return candidate if candidate.is_file() else None
+            return candidate if self._usable_pcd(candidate) else None
         for stage in ("bundle", "leveled"):
-            directory = self.dir_for(stage)
-            candidate = directory / "localization.pcd"
-            if candidate.is_file():
-                return candidate
+            if self.stage in STAGE_ORDER and STAGE_ORDER.index(stage) <= STAGE_ORDER.index(self.stage):
+                candidate = self.stage_pcd(stage)
+                if candidate is not None:
+                    return candidate
         return None
 
     def is_ready_for_nav(self) -> bool:
         """导航需要 bundle（或旧格式的完整包）。"""
+        return self.stage == "bundle" and self._bundle_available()
+
+    def _bundle_available(self) -> bool:
+        if self.stage_pcd("bundle") is None or self.navigation_package() is None:
+            return False
+        try:
+            self.navigation_radius()
+        except ValueError:
+            return False
+        return True
+
+    def stage_pcd(self, stage: str) -> Path | None:
+        if stage not in STAGE_ORDER:
+            return None
+        directory = self.root if self.legacy else self.dir_for(stage)
+        preferred = directory / _STAGE_PCD[stage]
+        if self._usable_pcd(preferred):
+            return preferred
+        # The navigation package has a fixed localization file contract.
+        if stage == "bundle":
+            return None
+        return next((p for p in sorted(directory.glob("*.pcd")) if self._usable_pcd(p)), None)
+
+    @staticmethod
+    def _usable_pcd(path: Path) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except FileNotFoundError:
+            return False
+
+    def infer_disk_stage(self) -> str:
+        """Find the last available product; don't resurrect stale downstream outputs."""
         if self.legacy:
-            return (self.root / "localization.pcd").is_file()
-        return self.stage == "bundle" and self.localization_pcd() is not None
+            return self.stage
+        stage = "empty"
+        latest = -1
+        for candidate in STAGE_ORDER:
+            pcd = self.stage_pcd(candidate)
+            if pcd is None or (candidate == "bundle" and not self._bundle_available()):
+                continue
+            try:
+                mtime = pcd.stat().st_mtime_ns
+            except FileNotFoundError:
+                continue
+            if mtime >= latest:
+                stage, latest = candidate, mtime
+        return stage
 
     def poses_store(self):
         """该项目的命名点位存储。延迟导入避免循环依赖。"""
@@ -126,6 +193,8 @@ class Project:
 
     def pcd_candidates(self) -> list[Path]:
         """当前阶段可供预览/处理的 PCD 文件。"""
+        if self.stage not in STAGE_ORDER:
+            return []
         stage_dir = self.dir_for(self.stage) if not self.legacy else self.root
         if not stage_dir.is_dir():
             return []
@@ -135,6 +204,7 @@ class Project:
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            "folder": self.root.name,
             "created": self.created,
             "stage": self.stage,
             "stages": self.stages,
@@ -176,14 +246,31 @@ class Project:
         self.save()
 
     def summary(self) -> dict:
+        stat = self.root.stat()
+        preview_files = {}
+        for stage in ((self.stage,) if self.legacy else STAGE_ORDER):
+            path = self.stage_pcd(stage)
+            if path is None:
+                continue
+            try:
+                file_stat = path.stat()
+            except FileNotFoundError:
+                continue
+            preview_files[stage] = {
+                "file": path.relative_to(self.root).as_posix(),
+                "revision": f"{file_stat.st_ino}:{file_stat.st_ctime_ns}:{file_stat.st_size}",
+            }
+        pcd = self.localization_pcd()
         return {
             "name": self.name,
             "folder": self.root.name,
+            "directory_id": f"{stat.st_dev}:{stat.st_ino}",
             "created": self.created,
             "stage": self.stage,
             "legacy": self.legacy,
             "nav_ready": self.is_ready_for_nav(),
-            "pcd": str(self.localization_pcd()) if self.localization_pcd() else None,
+            "pcd": str(pcd) if pcd else None,
+            "preview_files": preview_files,
             "radar_height": self.radar_height,
             "radar_height_source": self.radar_height_source,
         }
@@ -208,19 +295,27 @@ class ProjectStore:
             if loaded is not None:
                 projects.append(loaded)
         projects.sort(key=lambda p: (p.legacy, p.name))
-        return [p.summary() for p in projects]
+        summaries = []
+        for project in projects:
+            try:
+                summaries.append(project.summary())
+            except FileNotFoundError:
+                continue  # The folder may be renamed/deleted mid-scan.
+        return summaries
 
     def get(self, name: str) -> Project:
         """按目录名或项目名取项目。"""
-        for child in self.maps_root.iterdir():
-            if not child.is_dir():
-                continue
-            if child.name == name:
+        try:
+            children = list(self.maps_root.iterdir())
+        except FileNotFoundError:
+            children = []
+        for child in children:
+            if child.name == name and child.is_dir():
                 project = self._load_dir(child)
                 if project is not None:
                     return project
-        # 也允许用 project.json 里的 name 匹配
-        for child in self.maps_root.iterdir():
+        # 也允许用当前显示名匹配
+        for child in children:
             if not child.is_dir():
                 continue
             project = self._load_dir(child)
@@ -235,9 +330,16 @@ class ProjectStore:
                 data = json.loads(meta.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 return None
-            return Project(
+            name = data.get("name") or path.name
+            saved_folder = data.get("folder")
+            if saved_folder is None:
+                # Older manifests didn't store their folder. Recognize the names
+                # generated by unique_name(), including its duplicate suffixes.
+                matches = re.fullmatch(rf"\d{{4}}-\d{{2}}-\d{{2}}_{re.escape(slugify(name))}(?:_\d+)?", path.name)
+                saved_folder = path.name if matches else ""
+            project = Project(
                 root=path,
-                name=data.get("name") or path.name,
+                name=_FOLDER_DATE.sub("", name if saved_folder == path.name else path.name, count=1),
                 created=data.get("created", ""),
                 stage=data.get("stage", "raw"),
                 stages=data.get("stages", {}),
@@ -245,6 +347,8 @@ class ProjectStore:
                 radar_height_source=str(data.get("radar_height_source", "default")),
                 legacy=False,
             )
+            project.stage = project.infer_disk_stage()
+            return project
         if path.name.startswith(LEGACY_PREFIXES):
             stage = "bundle" if path.name.startswith("bundle_") else (
                 "leveled" if path.name.startswith("leveled_") else

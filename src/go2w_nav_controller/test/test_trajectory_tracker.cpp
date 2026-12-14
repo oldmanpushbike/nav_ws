@@ -136,6 +136,41 @@ TEST(Control, RotatesInPlaceWhenHeadingErrorLarge)
   EXPECT_DOUBLE_EQ(exec_time, 0.0);  // time must NOT advance while rotating
 }
 
+TEST(Control, AlignmentHasHysteresisAcrossTicks)
+{
+  auto traj = makeStraight(5.0, 0.5);
+  Pose2D pose{0.0, 0.0, 0.85};
+  double t = 0.0;
+  TrackingState state;
+  auto tick = [&]() {return computeControl(traj, pose, t, 0.05, defaultParams(), false, &state);};
+  EXPECT_EQ(tick().mode, ControlMode::Rotate);
+  pose.yaw = 0.65;
+  EXPECT_EQ(tick().mode, ControlMode::Rotate);
+  EXPECT_DOUBLE_EQ(t, 0.0);
+  pose.yaw = 0.4;
+  EXPECT_EQ(tick().mode, ControlMode::Track);
+  EXPECT_GT(t, 0.0);
+  pose.yaw = 0.65;
+  EXPECT_EQ(tick().mode, ControlMode::Track);
+}
+
+TEST(Replanning, ProjectionInterpolatesAndCanLimitTheJoinWindow)
+{
+  Trajectory traj;
+  traj.points = {{0, 0, 0, 0.0}, {1, 0, 0, 1.0}, {1, 1, 0, 2.0}, {0, 0.1, 0, 3.0}};
+  EXPECT_NEAR(closestTime(traj, {0.37, 0, 0}), 0.37, 1e-9);
+  EXPECT_NEAR(closestTime(traj, {0, 0.1, 0}, 0.6), 0.0, 1e-9);
+  EXPECT_NEAR(closestTime(traj, {0.9, 0, 0}, 0.6), 0.6, 1e-9);
+}
+
+TEST(Control, DoesNotAdvanceAfterLongTickGap)
+{
+  auto traj = makeStraight(5.0, 0.5);
+  double t = 0.0;
+  computeControl(traj, Pose2D{}, t, 1.0, defaultParams(), false);
+  EXPECT_DOUBLE_EQ(t, 0.0);
+}
+
 TEST(Control, TracksStraightLine)
 {
   auto traj = makeStraight(5.0, 0.5);
@@ -150,6 +185,105 @@ TEST(Control, TracksStraightLine)
   EXPECT_LE(out.cmd.vx, defaultParams().max_vx + 1e-9);
   EXPECT_NEAR(out.cmd.wz, 0.0, 1e-6);
   EXPECT_GT(exec_time, 0.0);      // advanced
+}
+
+TEST(Control, ReportsTheActualLookaheadOnTheActiveSegment)
+{
+  auto traj = makeStraight(5.0, 0.5);
+  auto params = defaultParams();
+  params.time_forward = 0.8;
+  double t = 0.0;
+  const auto track = computeControl(traj, Pose2D{}, t, 0.1, params, false);
+  ASSERT_TRUE(track.has_lookahead);
+  EXPECT_NEAR(track.lookahead.x(), 0.45, 1e-9);
+  t = 0.0;
+  const auto rotate = computeControl(traj, {0, 0, M_PI / 2}, t, 0.1, params, false);
+  ASSERT_TRUE(rotate.has_lookahead);
+  EXPECT_NEAR(rotate.lookahead.x(), 0.4, 1e-9);
+  EXPECT_DOUBLE_EQ(t, 0.0);
+}
+
+TEST(Control, DirectLineTracksForwardWithoutAlternatingSideSteps)
+{
+  Trajectory traj;
+  traj.points = {{0, 0, 0, 0.0}, {4, 0, 0, 12.0}};
+  Pose2D pose{0.0, 0.25, 0.0};
+  ControlParams params = defaultParams();
+  params.direct_line_tracking = true;
+  TrackingState state;
+  double progress = 0.0;
+  const auto first = computeControl(traj, pose, progress, 0.05, params, false, &state);
+  EXPECT_LT(first.cmd.wz, 0.0);
+  EXPECT_DOUBLE_EQ(first.cmd.vy, 0.0);
+  EXPECT_DOUBLE_EQ(progress, 0.0);
+  EXPECT_NEAR(first.lookahead.x(), 0.55, 1e-9);
+
+  bool finished = false;
+  for (int i = 0; i < 450; ++i) {
+    const auto out = computeControl(traj, pose, progress, 0.05, params, false, &state);
+    EXPECT_DOUBLE_EQ(out.cmd.vy, 0.0);
+    if (out.mode == ControlMode::Finished) { finished = true; break; }
+    pose.x += 0.05 * out.cmd.vx * std::cos(pose.yaw);
+    pose.y += 0.05 * out.cmd.vx * std::sin(pose.yaw);
+    pose.yaw += 0.05 * out.cmd.wz;
+  }
+  EXPECT_TRUE(finished);
+  EXPECT_LT(std::abs(pose.y), 0.05);
+}
+
+TEST(Control, DirectPolylineDoesNotSkipARequiredTurn)
+{
+  Trajectory traj;
+  traj.points = {{0, 0, 0, 0.0}, {2, 0, 0, 6.0}, {2, 3, 0, 15.0}};
+  ControlParams params = defaultParams();
+  params.direct_line_tracking = true;
+  TrackingState state;
+  double progress = 0.0;
+  auto out = computeControl(traj, {1.8, 0, 0}, progress, 0.05, params, false, &state);
+  ASSERT_TRUE(out.has_lookahead);
+  EXPECT_DOUBLE_EQ(out.lookahead.x(), 2.0);
+  EXPECT_DOUBLE_EQ(out.lookahead.y(), 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd.vy, 0.0);
+  EXPECT_EQ(state.segment, 0u);
+  out = computeControl(traj, {2.0, 0.05, 0}, progress, 0.05, params, false, &state);
+  EXPECT_EQ(state.segment, 1u);
+  EXPECT_EQ(out.mode, ControlMode::Rotate);
+  EXPECT_DOUBLE_EQ(out.cmd.vx, 0.0);
+  EXPECT_GT(out.lookahead.y(), 0.55);
+}
+
+TEST(Control, DirectTerminalYawDoesNotFightPositionAfterASmallDrift)
+{
+  Trajectory traj;
+  traj.points = {{0, 0, 0, 0.0}, {4, 0, 0, 12.0}};
+  traj.goal_yaw = -1.0;
+  ControlParams params = defaultParams();
+  params.direct_line_tracking = true;
+  TrackingState state;
+  double progress = 0.0;
+  auto out = computeControl(traj, {3.89, 0, 0}, progress, 0.05, params, false, &state);
+  EXPECT_EQ(out.mode, ControlMode::Rotate);
+  EXPECT_TRUE(state.aligning_goal);
+  out = computeControl(traj, {3.83, 0, 0}, progress, 0.05, params, false, &state);
+  EXPECT_EQ(out.mode, ControlMode::Rotate);
+  EXPECT_DOUBLE_EQ(out.cmd.vx, 0.0);
+  EXPECT_LT(out.cmd.wz, 0.0);
+  out = computeControl(traj, {3.70, 0, 0}, progress, 0.05, params, false, &state);
+  EXPECT_FALSE(state.aligning_goal);
+  EXPECT_EQ(out.mode, ControlMode::Track);
+}
+
+TEST(Control, DirectLineStopsWhenOutsideTheTrackingCorridor)
+{
+  Trajectory traj;
+  traj.points = {{0, 0, 0, 0.0}, {4, 0, 0, 12.0}};
+  ControlParams params = defaultParams();
+  params.direct_line_tracking = true;
+  double progress = 0.0;
+  const auto out = computeControl(traj, {0, 0.5, 0}, progress, 0.05, params, false);
+  EXPECT_EQ(out.mode, ControlMode::OffPath);
+  EXPECT_DOUBLE_EQ(out.cmd.vx, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd.wz, 0.0);
 }
 
 TEST(Control, LateralErrorProducesCorrection)
@@ -214,6 +348,67 @@ TEST(Control, GoalYawAlignmentRotatesAtEnd)
   const auto out = computeControl(traj, pose, exec_time, 0.1, defaultParams(), false);
   EXPECT_EQ(out.mode, ControlMode::Rotate);
   EXPECT_GT(out.cmd.wz, 0.0);
+}
+
+TEST(Control, ScanSteersTowardTheLookaheadWithoutSideSteps)
+{
+  auto traj = makeStraight(5.0, 0.5);
+  auto params = defaultParams();
+  params.scan_forward_tracking = true;
+  double t = 0.0;
+  const Pose2D stalled{0.0, 0.2, 0.0};
+  auto out = computeControl(traj, stalled, t, 0.05, params, false);
+  EXPECT_EQ(out.mode, ControlMode::Track);
+  EXPECT_DOUBLE_EQ(out.cmd.vy, 0.0);
+  EXPECT_LT(out.cmd.wz, 0.0);
+  for (int i = 0; i < 30; ++i) {
+    out = computeControl(traj, stalled, t, 0.05, params, false);
+  }
+  EXPECT_LE(t, 0.4);
+  EXPECT_TRUE(out.frozen);
+}
+
+TEST(Control, ScanStopsWhenOutsideItsLocalCorridor)
+{
+  auto traj = makeStraight(5.0, 0.5);
+  auto params = defaultParams();
+  params.scan_forward_tracking = true;
+  double t = 0.0;
+  const auto out = computeControl(traj, {0.0, 0.5, 0.0}, t, 0.05, params, false);
+  EXPECT_EQ(out.mode, ControlMode::OffPath);
+  EXPECT_DOUBLE_EQ(out.cmd.vx, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd.wz, 0.0);
+}
+
+TEST(Control, RollingSegmentEndsWithoutReportingArrival)
+{
+  auto traj = makeStraight(1.0, 0.5);
+  traj.final_segment = false;
+  double t = traj.duration();
+  const auto out = computeControl(traj, {1.0, 0.0, 0.0}, t, 0.05, defaultParams(), false);
+  EXPECT_EQ(out.mode, ControlMode::WaitingForSegment);
+  EXPECT_DOUBLE_EQ(out.cmd.vx, 0.0);
+  EXPECT_DOUBLE_EQ(out.cmd.wz, 0.0);
+  EXPECT_FALSE(out.frozen);
+}
+
+TEST(Control, HonorsFinalYawEvenWhenOppositeToApproach)
+{
+  auto traj = makeStraight(1.0, 0.5);
+  traj.goal_yaw = M_PI;
+  double t = traj.duration();
+  const auto out = computeControl(traj, {1.0, 0.0, M_PI}, t, 0.05, defaultParams(), false);
+  EXPECT_EQ(out.mode, ControlMode::Finished);
+}
+
+TEST(Control, TerminalApproachDoesNotKeepFeedingForwardLastSegmentVelocity)
+{
+  auto traj = makeStraight(1.0, 0.5);
+  double t = traj.duration();
+  const auto params = defaultParams();
+  const auto out = computeControl(traj, {0.8, 0.0, 0.0}, t, 0.05, params, false);
+  EXPECT_EQ(out.mode, ControlMode::Track);
+  EXPECT_NEAR(out.cmd.vx, 0.2 * params.kp_pos, 1e-9);
 }
 
 // ----------------------------------------------------------------- smoothing

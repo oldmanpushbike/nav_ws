@@ -29,7 +29,7 @@ def quat_from_yaw(yaw: float):
 def make_odometry_msg(x=1.0, y=2.0, z=0.3, yaw=0.0):
     qx, qy, qz, qw = quat_from_yaw(yaw)
     return SimpleNamespace(
-        header=SimpleNamespace(frame_id="camera_init"),
+        header=SimpleNamespace(frame_id="camera_init", stamp=SimpleNamespace(sec=100, nanosec=0)),
         child_frame_id="body",
         pose=SimpleNamespace(pose=SimpleNamespace(
             position=SimpleNamespace(x=x, y=y, z=z),
@@ -69,12 +69,14 @@ def make_string_msg(payload: str):
     return SimpleNamespace(data=payload)
 
 
-def make_path_msg(points, frame="map"):
+def make_path_msg(points, frame="map", yaw=0.0):
+    qx, qy, qz, qw = quat_from_yaw(yaw)
     return SimpleNamespace(
         header=SimpleNamespace(frame_id=frame,
                                stamp=SimpleNamespace(sec=100, nanosec=0)),
         poses=[SimpleNamespace(pose=SimpleNamespace(
-            position=SimpleNamespace(x=p[0], y=p[1], z=p[2])
+            position=SimpleNamespace(x=p[0], y=p[1], z=p[2]),
+            orientation=SimpleNamespace(x=qx, y=qy, z=qz, w=qw),
         )) for p in points],
     )
 
@@ -153,7 +155,8 @@ class BridgeCallbackTests(unittest.TestCase):
         self.assertEqual(self.bridge.localization_text(), "not json")
 
     def test_path_records_last_point(self):
-        self.bridge._on_path(make_path_msg([(0, 0, 0), (1, 2, 0.1)]))
+        self.bridge._on_path(make_path_msg([(0, 0, 0), (1, 2, 0.1)], yaw=1.2))
+        self.assertAlmostEqual(self.bridge.snapshot()["path"]["last_yaw"], 1.2)
         sample = self.bridge.path_sample()
         self.assertEqual(sample.count, 2)
         self.assertAlmostEqual(sample.last_point[0], 1.0)
@@ -253,6 +256,39 @@ class SnapshotTests(unittest.TestCase):
         snap = self.bridge.snapshot()
         self.assertGreater(snap["odometry"]["age"], 4)
         self.assertFalse(snap["odometry"]["fresh"])
+
+    def test_scan_grid_is_on_demand_and_drops_previous_run(self):
+        self.assertFalse(self.bridge._want_scan_grid_locked("inflated"))
+        self.assertEqual(self.bridge.scan_grid("run1", ["inflated"]), {})
+        self.assertTrue(self.bridge._want_scan_grid_locked("inflated"))
+        self.assertFalse(self.bridge._want_scan_grid_locked("occupied"))
+        now = self.bridge._stamp()
+        layer = {"points": [[1, 2, 3]], "stamp": 1.0}
+        self.bridge._scan_grid_layers["inflated"] = (now, layer)
+        self.assertEqual(self.bridge.scan_grid("run1", ["inflated"]), {"inflated": layer})
+        self.bridge._scan_grid_layers["inflated"] = (now - 2, layer)
+        self.assertEqual(self.bridge.scan_grid("run1", ["inflated"]), {})
+        self.bridge._scan_grid_layers["inflated"] = (now, layer)
+        self.assertEqual(self.bridge.scan_grid("run2", ["inflated"]), {})
+
+    def test_local_preview_only_surfaces_current_scan_trajectory(self):
+        points = [SimpleNamespace(x=0, y=0, z=0), SimpleNamespace(x=1, y=1, z=0)]
+        header = SimpleNamespace(frame_id="map", stamp=SimpleNamespace(sec=100, nanosec=0))
+        msg = SimpleNamespace(source=2, traj_id=8, points=points, header=header)
+        self.bridge.clear_path(goal_stamp_ns=101_000_000_000)
+        self.bridge._on_local_trajectory(msg)
+        self.assertIsNone(self.bridge.snapshot()["local_trajectory"])
+        header.stamp.sec = 102
+        self.bridge._on_local_trajectory(msg)
+        self.assertEqual(self.bridge.snapshot()["local_trajectory"]["id"], 8)
+        msg.points = []
+        self.bridge._on_local_trajectory(msg)
+        self.assertIsNone(self.bridge.snapshot()["local_trajectory"])
+
+    def test_path_before_current_goal_is_ignored(self):
+        self.bridge.clear_path(goal_stamp_ns=101_000_000_000)
+        self.bridge._on_path(make_path_msg([(0, 0, 0), (1, 2, 0.1)]))
+        self.assertIsNone(self.bridge.snapshot()["path"])
 
     def test_publish_without_node_fails_gracefully(self):
         self.assertFalse(self.bridge.publish_initial_pose(1, 2, 0.4, 0.0))

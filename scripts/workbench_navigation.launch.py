@@ -45,17 +45,21 @@ def _scan_nodes(context):
         Node(package='scan_adapter', executable='tf_to_odometry_node',
              name='tf_to_odometry', output='screen',
              parameters=[dict(map_frame='map', body_frame='body',
-                              sensor_frame='livox_frame',
+                              sensor_frame='body' if mode == 'unified_scan' else 'livox_frame',
+                              tracking_odom_frame='camera_init' if mode == 'unified_scan' and
+                                  LaunchConfiguration('scan_drive').perform(context).lower() == 'true' else '',
                               body_pose_topic='/body_pose',
                               sensor_pose_topic='/sensor_pose')]),
         Node(package='scan_adapter', executable='path_relay_node',
              name='path_relay', output='screen',
              parameters=[dict(input_path='/planned_path',
                               output_path='/initial_path',
-                              republish_period=1.0)]),
+                              repeat_count=1 if mode == 'unified_scan' else 5)]),
         Node(package='scan_planner', executable='scan_planner_node',
              name='scan_planner_node', output='screen',
-             parameters=[str(Path(scan_adapter_share)/'config/scan_planner_go2w.yaml')],
+             parameters=[str(Path(scan_adapter_share)/'config/scan_planner_go2w.yaml'),
+                         *([{'grid_map.need_extrinsic': False,
+                             'fsm.thresh_replan': 0.60}] if mode == 'unified_scan' else [])],
              remappings=[('body_pose', '/body_pose'), ('sensor_pose', '/sensor_pose'),
                          ('cloud', cloud_topic), ('initial_path', '/initial_path')]),
     ]
@@ -75,16 +79,37 @@ def _unified_nodes(context):
 
     source = 'bspline' if mode == 'unified_scan' else 'path'
     share = get_package_share_directory('go2w_nav_controller')
-    cruise = LaunchConfiguration('cruise_speed').perform(context)
+    cruise = float(LaunchConfiguration('cruise_speed').perform(context))
+    motion_test = LaunchConfiguration('motion_test').perform(context).lower() == 'true'
+    scan_drive = mode == 'unified_scan' and LaunchConfiguration('scan_drive').perform(context).lower() == 'true'
+    direct_drive = mode == 'unified' and LaunchConfiguration('direct_drive').perform(context).lower() == 'true'
 
     return [
         Node(package='go2w_nav_controller', executable='trajectory_adapter_node',
              name='trajectory_adapter', output='screen',
              parameters=[str(Path(share)/'config/adapter.yaml'),
-                         dict(source=source, cruise_speed=float(cruise))]),
+                         dict(source=source, cruise_speed=min(cruise, 0.12) if motion_test else cruise)]),
         Node(package='go2w_nav_controller', executable='trajectory_controller_node',
              name='trajectory_controller', output='screen',
-             parameters=[str(Path(share)/'config/controller.yaml')]),
+             remappings=[('/cmd_vel', '/workbench/motion/cmd_vel'),
+                         ('/go2w_cmd_enabled', '/workbench/motion/go2w_cmd_enabled'),
+                         ('/navigation/localization_valid', '/workbench/motion/localization_valid')]
+                         if motion_test or scan_drive or direct_drive else [],
+             parameters=[str(Path(share)/'config/controller.yaml'),
+                         dict(scan_execution_feedback=(mode == 'unified_scan'),
+                              preview_only=(mode == 'unified_scan' and not scan_drive),
+                              **({'allow_manual_override': False, 'localization_timeout': 0.3,
+                                  'allow_retained_path': True,
+                                  'tracking_odom_frame': 'camera_init',
+                                  'direct_line_tracking': True,
+                                  'trace_tracking': True} if direct_drive else {}),
+                              **({'allow_manual_override': False, 'localization_timeout': 0.3,
+                                  'tracking_odom_frame': 'camera_init', 'scan_forward_tracking': True,
+                                  'trace_tracking': True,
+                                  'trajectory_timeout': float(LaunchConfiguration(
+                                      'scan_trajectory_timeout').perform(context))} if scan_drive else {}),
+                              **({'allow_manual_override': False, 'max_vx': 0.12,
+                                  'max_vy': 0.04, 'max_vyaw': 0.25} if motion_test else {}))]),
     ]
 
 
@@ -110,6 +135,10 @@ def generate_launch_description():
         DeclareLaunchArgument('controller_mode', default_value='unified'),
         DeclareLaunchArgument('scan_cloud_topic', default_value='/cloud_registered_body'),
         DeclareLaunchArgument('cruise_speed', default_value='0.35'),
+        DeclareLaunchArgument('motion_test', default_value='false'),
+        DeclareLaunchArgument('scan_drive', default_value='false'),
+        DeclareLaunchArgument('direct_drive', default_value='false'),
+        DeclareLaunchArgument('scan_trajectory_timeout', default_value='5.0'),
         # Diagnostic: disable heuristic preblocking to check whether narrow
         # corridors are rejected by the automatic mask rather than by the map.
         ExecuteProcess(cmd=[sys.executable,

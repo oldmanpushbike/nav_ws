@@ -115,6 +115,8 @@ const before = picked.length;
 globalThis.__hits = [{ x: 0.02, y: 0.02, z: 0 }];
 view._onPointerMove({ pointerId: 3 });
 check("微小位移不更新朝向", picked.length === before);
+view._onPointerUp({ pointerId: 3 });
+check("轻点不强制把朝向改成 0", picked.at(-1).yaw === null);
 
 console.log(`\n通过 ${pass}/${pass + fail}`);
 process.exit(fail ? 1 : 0);

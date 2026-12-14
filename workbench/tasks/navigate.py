@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
+import time
 import uuid
 from typing import Any
 
@@ -19,6 +21,7 @@ _WS_ROOT = Path(__file__).resolve().parents[2]
 #: 路径多久算过期。控制器轨迹超时是 3 秒，规划器会周期重发；
 #: 30 秒还没新路径，说明规划器已经停了，此时执行等于盲目运动。
 PATH_MAX_AGE = 30.0
+PLAN_TIMEOUT = 12.0
 
 #: 定位 fitness 低于这个值不允许执行。
 MIN_FITNESS = 0.5
@@ -33,46 +36,103 @@ class NavigateTask(Task):
     def __init__(self, context: TaskContext):
         super().__init__(context)
         self._controller_mode = "unified"
+        self.robot_radius: float | None = None
+        self.direct_drive = False
         self._goal: dict | None = None
         self._stopped = False
         self._executing = False
         self._goal_revision = 0
+        self._goal_requested_at: float | None = None
         self.run_id = ""
 
     def _start(self, **kwargs: Any) -> TaskResult:
         project = kwargs.get("project")
         if project is None:
             return TaskResult.failure("请先选择地图项目")
-        if not project.is_ready_for_nav():
+        if project.stage != "bundle" or project.stage_pcd("bundle") is None:
             return TaskResult.failure("该项目还没有完成打包，不能用于导航")
+        package = project.navigation_package()
+        if package is None:
+            return TaskResult.failure("找不到完整的导航地图包，请重新打包后再启动导航")
+        try:
+            radius = project.navigation_radius()
+        except ValueError as exc:
+            return TaskResult.failure(str(exc))
 
         mode = str(kwargs.get("controller_mode", "unified")).lower()
-        if mode not in ("unified", "unified_scan", "d1", "scan"):
+        direct_drive = mode == "unified_direct"
+        if mode not in ("unified", "unified_scan", "unified_direct", "d1", "scan"):
             return TaskResult.failure(f"未知控制器: {mode}")
+        interface = getattr(self.context.ros, "motion_interface", "")
+        if not isinstance(interface, str):
+            interface = ""
+        scan_drive = getattr(self.context.ros, "scan_drive", False) is True
+        if direct_drive and not scan_drive:
+            return TaskResult.failure("连续直跟需要正常实机工作台")
+        if direct_drive:
+            mode = "unified"
+        elif scan_drive and mode == "unified":
+            mode = "unified_scan"
+        if interface and mode not in ("unified", "unified_scan"):
+            return TaskResult.failure("实机低速联调只支持统一控制器")
+        motion = bool(interface and (mode == "unified" or scan_drive))
         self._controller_mode = mode
+        self.direct_drive = direct_drive
         self.run_id = uuid.uuid4().hex
         self._stopped = False
         self._goal = None
+        self._goal_requested_at = None
         self._executing = False
 
         # 让导航栈复用已有的 rosbridge（建图时已按需要拉起），
         # 避免两个实例抢 9090。launch_web 保持 false 就不会再起一个。
         args = ["ros2", "launch", str(_WS_ROOT / "scripts/workbench_navigation.launch.py"),
                 f"controller_mode:={mode}", "launch_web:=false",
-                f"package_path:={project.root if project.legacy else project.bundle_dir}"]
+                f"package_path:={package}", f"radius:={radius}"]
         # 启动栈仅用于预览，先撤销运动使能；只有明确执行才重新使能。
         if not self.context.publish_stop():
             return TaskResult.failure("无法禁用运动输出，拒绝启动导航栈")
+        if scan_drive:
+            self.context.ros.set_direct_drive(direct_drive)
+        if motion:
+            args.append("direct_drive:=true" if direct_drive else
+                        "scan_drive:=true" if scan_drive else "motion_test:=true")
         self.context.runtime.spawn("nav", args)
-        return TaskResult.success("导航栈已启动", controller_mode=mode)
+        if motion:
+            try:
+                self.context.runtime.spawn("bridge", [
+                    "ros2", "run", "go2w_cmd_bridge", "go2w_cmd_bridge", "--ros-args",
+                    "-p", f"network_interface:={interface}", "-p", "start_enabled:=false",
+                    "-p", "max_vx:=0.35" if scan_drive else "max_vx:=0.12",
+                    "-p", "max_vy:=0.10" if scan_drive else "max_vy:=0.04",
+                    "-p", "max_vyaw:=0.60" if scan_drive else "max_vyaw:=0.25",
+                    "-p", "cmd_timeout:=0.25", "-r", "/cmd_vel:=/workbench/motion/cmd_vel",
+                    "-r", "/go2w_cmd_enable:=/workbench/motion/go2w_cmd_enable",
+                    "-r", "/go2w_cmd_enabled:=/workbench/motion/go2w_cmd_enabled",
+                    "-r", "/go2w_control_heartbeat:=/workbench/motion/heartbeat" if scan_drive
+                    else "/go2w_control_heartbeat:=/workbench/motion/unused_heartbeat",
+                ])
+            except Exception:
+                self.context.runtime.stop("nav", "bridge")
+                return TaskResult.failure("无法启动托管命令桥，请检查网卡和命令桥日志")
+        self.robot_radius = radius
+        return TaskResult.success(f"导航栈已启动（规划半径 {radius:g} m）",
+                                  controller_mode=mode, robot_radius=radius)
 
     # ── 目标 ──────────────────────────────────────────────
     def set_goal(self, x: float, y: float, z: float, yaw: float = 0.0,
                  frame_id: str = "map") -> TaskResult:
         if not self._active:
             return TaskResult.failure("导航栈还没启动")
+        if not self.context.runtime.running("nav"):
+            return TaskResult.failure("导航进程未运行，请结束导航后重新启动")
         if not self.context.runtime.ros_ready():
             return TaskResult.failure("ROS 未就绪，无法下发目标")
+        ros = self.context.ros
+        if ros is not None and hasattr(ros, "planner_error"):
+            error = ros.planner_error()
+            if error:
+                return TaskResult.failure(error)
 
         if self._executing:
             if not self.context.publish_stop():
@@ -81,16 +141,20 @@ class NavigateTask(Task):
             self._stopped = True
         if self.context.ros is not None and hasattr(self.context.ros, "clear_path"):
             self.context.ros.clear_path()
+        requested_at = time.monotonic()
         published = self.context.publish_goal(x, y, z, yaw, frame_id)
         if not published:
-            return TaskResult.failure("目标点发布失败，请检查 rosbridge")
+            self._stopped = True
+            return TaskResult.failure("起终点发布失败，请检查定位和里程计状态")
 
         self._goal = dict(x=float(x), y=float(y), z=float(z),
                           yaw=float(yaw), frame_id=frame_id)
         self._stopped = False
         self._executing = False
+        self._goal_requested_at = requested_at
         self._goal_revision += 1
-        return TaskResult.success("目标已下发，等待规划结果", goal=self._goal)
+        return TaskResult.success("目标已下发，等待规划结果", goal=self._goal,
+                                  run_id=self.run_id, goal_revision=self._goal_revision)
 
     # ── 就绪判断 ──────────────────────────────────────────
     def readiness(self, status: dict) -> dict:
@@ -106,7 +170,14 @@ class NavigateTask(Task):
             path_age is None or path_age <= PATH_MAX_AGE)
 
         reasons: list[str] = []
-        if not self._active or not self.context.runtime.running("nav"):
+        nav_running = self._active and self.context.runtime.running("nav")
+        if self._controller_mode == "unified_scan" and getattr(self.context.ros, "scan_drive", False) is not True:
+            reasons.append("当前 SCAN 模式仅供预览，尚未开放实机行走")
+        elif nav_running and hasattr(self.context.ros, "motion_blockers"):
+            reasons.extend(self.context.ros.motion_blockers())
+            if getattr(self.context.ros, "motion_interface", "") and not self.context.runtime.running("bridge"):
+                reasons.append("托管命令桥未运行，请查看服务日志")
+        if not nav_running:
             reasons.append("导航栈没有运行")
         if not accepted:
             reasons.append("定位未通过匹配")
@@ -114,17 +185,19 @@ class NavigateTask(Task):
             reasons.append(f"匹配度过低（{fitness:.2f} < {MIN_FITNESS}）")
         if path_count < 2:
             reasons.append("还没有规划路径")
-        elif not path_fresh:
-            reasons.append("路径已过期，请重新规划")
+        elif not path_fresh and self._controller_mode != "unified_scan" and not self.direct_drive:
+            reasons.append("直跟轨迹已过期，请重新规划")
         if self._stopped:
             reasons.append("已停止，重新规划后才能执行")
         if self._goal is None:
             reasons.append("还没有设置目标点")
-        elif path_count >= 2 and path.get("last_point"):
-            endpoint = path["last_point"]
-            if ((float(endpoint[0]) - self._goal["x"]) ** 2 +
-                    (float(endpoint[1]) - self._goal["y"]) ** 2) ** 0.5 > 0.5:
-                reasons.append("规划路径尚未对应当前目标")
+        elif path_count >= 2:
+            mismatch = self._path_mismatch(path)
+            if mismatch:
+                reasons.append(mismatch)
+
+        if self._plan_timed_out(path if not self._path_mismatch(path) and path_count >= 2 else {}):
+            reasons.append("规划器未在时限内返回符合当前目标的路径")
 
         return {
             "ready": not reasons,
@@ -135,7 +208,61 @@ class NavigateTask(Task):
             "path_age": path_age,
         }
 
+    def _path_mismatch(self, path: dict) -> str:
+        if self._goal is None:
+            return "还没有设置目标点"
+        if path.get("frame_id", "map") != "map":
+            return "规划路径不在地图坐标系中"
+        endpoint = path.get("last_point")
+        if endpoint and math.hypot(endpoint[0] - self._goal["x"], endpoint[1] - self._goal["y"]) > 0.5:
+            return "规划路径尚未对应当前目标"
+        last_yaw = path.get("last_yaw")
+        if last_yaw is not None and (not math.isfinite(last_yaw) or
+                abs(math.remainder(last_yaw - self._goal["yaw"], math.tau)) > math.radians(5)):
+            return "规划路径尚未匹配目的地朝向"
+        return ""
+
+    def _plan_timed_out(self, matching_path: dict) -> bool:
+        if self._goal_requested_at is None:
+            return False
+        elapsed = time.monotonic() - self._goal_requested_at
+        age = matching_path.get("age")
+        return elapsed - (age or 0.0) > PLAN_TIMEOUT
+
+    def plan_status(self, status: dict, *, nav_alive: bool, closing: bool) -> dict:
+        """Shared plan lifecycle; preview is independent of motion readiness."""
+        path = status.get("path") or {}
+        mismatch = self._path_mismatch(path) if path.get("count", 0) >= 2 else ""
+        matched = path.get("count", 0) >= 2 and not mismatch
+        preview = False
+        if self._goal is None:
+            state, reason = "idle", "请选择目的地"
+        elif closing or self._stopped:
+            state, reason = "cancelled", "规划已取消，请重新规划"
+        elif not nav_alive:
+            state, reason = "failed", "导航进程已退出"
+        elif path.get("count") == 0:
+            state, reason = "failed", "规划器找不到连通路径，请检查起点和目的地是否可通行"
+        elif path.get("count") == 1:
+            state, reason = "failed", "起点和目的地落在同一个栅格，请选更远的目标"
+        elif self._plan_timed_out(path if matched else {}):
+            state, reason = "failed", mismatch or "规划器未返回路径，请检查起点和目标是否可通行"
+        elif matched:
+            preview = True
+            fresh = path.get("fresh") and (path.get("age") or 0) <= PATH_MAX_AGE
+            if self._controller_mode == "unified_scan":
+                state, reason = "ready", "全局参考路线已发布，SCAN 单独更新局部轨迹"
+            elif self.direct_drive:
+                state, reason = "ready", "全局路线已发布，直跟模式不主动避障"
+            else:
+                state, reason = ("ready", "路径已生成") if fresh else ("expired", "路径已过期，仅供预览")
+        else:
+            state, reason = "planning", "正在等待当前目的地的规划结果"
+        return {"state": state, "reason": reason, "preview": preview}
+
     def execute(self, status: dict) -> TaskResult:
+        if self._controller_mode == "unified_scan" and getattr(self.context.ros, "scan_drive", False) is not True:
+            return TaskResult.failure("当前 SCAN 模式仅供预览，尚未开放实机行走")
         state = self.readiness(status)
         if not state["ready"]:
             return TaskResult.failure("不能执行：" + "；".join(state["reasons"]),

@@ -47,10 +47,11 @@ class SensorStack:
             # 前端 3D 视图靠 rosbridge 拿实时点云，没有它实时按钮永远是空的。
             # 建图与定位都需要，所以在这里统一拉起。
             if not runtime.running("rosbridge"):
-                runtime.spawn("rosbridge", [
-                    "ros2", "launch", "rosbridge_server",
-                    "rosbridge_websocket_launch.xml",
-                ], ports=(9090,))
+                args = ["ros2", "launch", "rosbridge_server", "rosbridge_websocket_launch.xml"]
+                interface = getattr(self.context.ros, "motion_interface", "")
+                if isinstance(interface, str) and interface:
+                    args.append("address:=127.0.0.1")  # Phone UI uses HTTP, not this unauthenticated ROS socket.
+                runtime.spawn("rosbridge", args, ports=(9090,))
             runtime.spawn("livox", ["ros2", "launch", "livox_ros_driver2",
                                     "msg_MID360s_launch.py"])
             lio_args = ["ros2", "run", "fast_lio", "fastlio_mapping", "--ros-args",

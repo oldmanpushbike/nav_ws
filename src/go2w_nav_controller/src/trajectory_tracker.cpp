@@ -82,20 +82,34 @@ Eigen::Vector3d velocityAt(const Trajectory & traj, double t)
     (b.z - a.z) / span};
 }
 
-double closestTime(const Trajectory & traj, const Pose2D & pose)
+double closestTime(const Trajectory & traj, const Pose2D & pose, double max_time, double min_time)
 {
   if (traj.points.empty()) {
     return 0.0;
   }
-  double best_t = traj.points.front().t;
+  double best_t = std::clamp(min_time, traj.points.front().t, traj.duration());
   double best_d2 = std::numeric_limits<double>::max();
-  for (const auto & p : traj.points) {
-    const double dx = p.x - pose.x;
-    const double dy = p.y - pose.y;
-    const double d2 = dx * dx + dy * dy;
+  const Eigen::Vector2d position(pose.x, pose.y);
+  for (std::size_t i = 0; i + 1 < traj.points.size(); ++i) {
+    const auto & a = traj.points[i];
+    const auto & b = traj.points[i + 1];
+    if (a.t > max_time) {
+      break;
+    }
+    if (b.t < min_time) {
+      continue;
+    }
+    const Eigen::Vector2d origin(a.x, a.y);
+    const Eigen::Vector2d delta(b.x - a.x, b.y - a.y);
+    const double span = b.t - a.t;
+    const double bound = std::clamp((max_time - a.t) / span, 0.0, 1.0);
+    const double lower = std::clamp((min_time - a.t) / span, 0.0, bound);
+    const double u = delta.squaredNorm() > kEps ?
+      std::clamp((position - origin).dot(delta) / delta.squaredNorm(), lower, bound) : lower;
+    const double d2 = (position - origin - u * delta).squaredNorm();
     if (d2 < best_d2) {
       best_d2 = d2;
-      best_t = p.t;
+      best_t = a.t + u * span;
     }
   }
   return best_t;
@@ -118,19 +132,120 @@ double desiredYaw(const Trajectory & traj, double t, const Eigen::Vector3d & pos
   return fallback_yaw;
 }
 
+namespace
+{
+ControlOutput trackPolyline(
+  const Trajectory & traj, const Pose2D & pose, double & progress,
+  const ControlParams & params, TrackingState * state)
+{
+  ControlOutput out;
+  const Eigen::Vector2d robot(pose.x, pose.y);
+  const std::size_t last = traj.points.size() - 2;
+  std::size_t segment = state ? std::min(state->segment, last) : segmentIndexAt(traj, progress);
+  while (segment < last) {
+    const auto & waypoint = traj.points[segment + 1];
+    if ((robot - Eigen::Vector2d(waypoint.x, waypoint.y)).norm() > std::min(0.10, params.finish_dist)) {
+      break;
+    }
+    ++segment;
+    if (state) {
+      state->segment = segment;
+      state->aligning = true;
+    }
+  }
+  const auto & a = traj.points[segment];
+  const auto & b = traj.points[segment + 1];
+  const Eigen::Vector2d start(a.x, a.y), end(b.x, b.y);
+  const Eigen::Vector2d delta = end - start;
+  const double length = delta.norm();
+  if (length < kEps) {
+    return out;
+  }
+  const Eigen::Vector2d direction = delta / length;
+  const double projected = std::clamp((robot - start).dot(direction), 0.0, length);
+  out.position_error = (robot - (start + projected * direction)).norm();
+  if (out.position_error > params.line_max_error_m) {
+    out.mode = ControlMode::OffPath;
+    return out;
+  }
+  const double goal_distance = (end - robot).norm();
+  // Small shifts while turning must not restart the position approach.
+  const double goal_gate = params.finish_dist + (state && state->aligning_goal ? 0.12 : 0.0);
+  const bool at_goal = segment == last && goal_distance <= goal_gate;
+  if (state) state->aligning_goal = at_goal;
+  if (at_goal) {
+    if (state) state->aligning = false;
+    progress = b.t;
+    const double error = std::isfinite(traj.goal_yaw) ? normalizeAngle(traj.goal_yaw - pose.yaw) : 0.0;
+    if (std::abs(error) > params.goal_yaw_tolerance) {
+      out.mode = ControlMode::Rotate;
+      out.frozen = true;
+      out.heading_error = error;
+      out.cmd.wz = std::clamp(params.kp_yaw * error, -params.max_vyaw, params.max_vyaw);
+    } else {
+      out.mode = ControlMode::Finished;
+    }
+    return out;
+  }
+
+  // Progress follows the measured projection, not wall time. Aim from the
+  // robot toward a point on the line, so the heading itself corrects lateral error.
+  progress = a.t + projected / length * (b.t - a.t);
+  const double look = std::min(length, projected + std::max(0.20, params.line_lookahead_m));
+  const Eigen::Vector2d target = start + look * direction;
+  out.has_lookahead = true;
+  out.lookahead = {target.x(), target.y(), a.z + look / length * (b.z - a.z)};
+  const auto offset = target - robot;
+  out.heading_error = normalizeAngle(std::atan2(offset.y(), offset.x()) - pose.yaw);
+  const double enter = std::max(0.0, params.heading_error_threshold);
+  const double resume = std::clamp(params.heading_resume_threshold, 0.0, enter);
+  const bool aligning = std::abs(out.heading_error) > (state && state->aligning ? resume : enter);
+  if (state) state->aligning = aligning;
+  if (aligning) {
+    out.mode = ControlMode::Rotate;
+    out.frozen = true;
+    out.cmd.wz = std::clamp(params.kp_yaw * out.heading_error, -params.max_vyaw, params.max_vyaw);
+    return out;
+  }
+  out.mode = ControlMode::Track;
+  const double cruise = traj.cruise_speed > 0.0 ? std::min(traj.cruise_speed, params.max_vx) : params.max_vx;
+  const double speed = std::min(cruise, 0.8 * goal_distance) *
+    std::max(0.0, std::cos(out.heading_error));
+  out.cmd.vx = speed;
+  // Pure pursuit curvature; no sideways velocity fighting the yaw correction.
+  out.cmd.wz = std::clamp(2.0 * speed * std::sin(out.heading_error) /
+    std::max(0.20, offset.norm()), -params.max_vyaw, params.max_vyaw);
+  return out;
+}
+}  // namespace
+
 ControlOutput computeControl(
   const Trajectory & traj, const Pose2D & pose, double & exec_time, double dt,
-  const ControlParams & params, bool at_goal_by_planner)
+  const ControlParams & params, bool at_goal_by_planner, TrackingState * state)
 {
   ControlOutput out;
   if (!traj.valid()) {
     out.mode = ControlMode::Idle;
     return out;
   }
+  if (params.direct_line_tracking) {
+    return trackPolyline(traj, pose, exec_time, params, state);
+  }
 
   const double duration = traj.duration();
   exec_time = std::clamp(exec_time, 0.0, duration);
 
+  const Eigen::Vector2d robot(pose.x, pose.y);
+  double observed = exec_time;
+  if (params.scan_forward_tracking) {
+    observed = closestTime(traj, pose, exec_time + 1.5, std::max(0.0, exec_time - 1.0));
+    const Eigen::Vector2d nearest = positionAt(traj, observed).head<2>();
+    out.position_error = (nearest - robot).norm();
+    if (out.position_error > params.line_max_error_m) {
+      out.mode = ControlMode::OffPath;
+      return out;
+    }
+  }
   const Eigen::Vector3d pos_des = positionAt(traj, exec_time);
   const double yaw_des = desiredYaw(
     traj, exec_time, pos_des, params.time_forward, pose.yaw);
@@ -139,22 +254,29 @@ ControlOutput computeControl(
 
   const Eigen::Vector2d pos_err(
     pos_des.x() - pose.x, pos_des.y() - pose.y);
-  out.position_error = pos_err.norm();
+  if (!params.scan_forward_tracking) out.position_error = pos_err.norm();
 
-  // --- rotate in place when heading is badly off -------------------------
-  if (std::abs(yaw_err) > params.heading_error_threshold) {
-    out.mode = ControlMode::Rotate;
-    out.frozen = true;
-    out.cmd.wz = std::clamp(
-      params.kp_yaw * yaw_err, -params.max_vyaw, params.max_vyaw);
-    return out;   // do NOT advance exec_time while rotating
-  }
-
+  // Handle the terminal yaw before path-tangent alignment. Otherwise these
+  // two heading targets can fight each other at the final waypoint.
   // --- finished? ---------------------------------------------------------
   const bool reached_end = exec_time >= duration - kEps;
+  if (reached_end && !traj.final_segment && !at_goal_by_planner) {
+    if (state) {
+      state->aligning = false;
+    }
+    out.mode = ControlMode::WaitingForSegment;
+    return out;
+  }
+  const double goal_gate = params.finish_dist + (state && state->aligning_goal ? 0.12 : 0.0);
+  const auto final_point = positionAt(traj, duration);
+  const Eigen::Vector2d final_error = final_point.head<2>() - robot;
   const bool at_goal = at_goal_by_planner ||
-    (reached_end && out.position_error < params.finish_dist);
+    (traj.final_segment && (reached_end || (state && state->aligning_goal)) && final_error.norm() < goal_gate);
+  if (state) state->aligning_goal = at_goal;
   if (at_goal) {
+    if (state) {
+      state->aligning = false;
+    }
     // Optional final yaw alignment.
     if (!std::isnan(traj.goal_yaw)) {
       const double goal_err = normalizeAngle(traj.goal_yaw - pose.yaw);
@@ -171,12 +293,51 @@ ControlOutput computeControl(
     return out;   // zero twist
   }
 
+  // Hysteresis avoids flipping between braking to turn and accelerating to walk.
+  // Past the nominal end, steer to the actual goal position rather than its tangent.
+  const auto ahead = [&](double time) {
+    return positionAt(traj, std::min(duration, time + std::max(0.0, params.time_forward)));
+  };
+  const auto yawToPoint = [&](const Eigen::Vector3d & point, double fallback) {
+    const Eigen::Vector2d offset = point.head<2>() - robot;
+    return offset.squaredNorm() > 1e-4 ?
+      normalizeAngle(std::atan2(offset.y(), offset.x()) - pose.yaw) : fallback;
+  };
+  const double drive_yaw_err = params.scan_forward_tracking ? yawToPoint(ahead(exec_time), yaw_err) :
+    reached_end ? normalizeAngle(std::atan2(pos_err.y(), pos_err.x()) - pose.yaw) : yaw_err;
+  const double enter = std::max(0.0, params.heading_error_threshold);
+  const double resume = std::clamp(params.heading_resume_threshold, 0.0, enter);
+  const double threshold = state && state->aligning ? resume : enter;
+  const bool aligning = std::abs(drive_yaw_err) > threshold;
+  if (state) {
+    state->aligning = aligning;
+  }
+  if (aligning) {
+    out.has_lookahead = true;
+    out.lookahead = positionAt(traj, std::min(duration, exec_time + std::max(0.0, params.time_forward)));
+    out.mode = ControlMode::Rotate;
+    out.frozen = true;
+    out.heading_error = drive_yaw_err;
+    out.cmd.wz = std::clamp(params.kp_yaw * drive_yaw_err, -params.max_vyaw, params.max_vyaw);
+    return out;
+  }
+
   // --- normal tracking ---------------------------------------------------
   out.mode = ControlMode::Track;
-  exec_time = std::min(duration, exec_time + std::max(0.0, dt));
+  const double step = std::isfinite(dt) && dt > 0.0 && dt <= 0.2 ? dt : 0.0;
+  const double lead = std::max(exec_time, observed + 0.4);
+  const double next = std::min(duration, exec_time + step);
+  if (!params.scan_forward_tracking || next <= lead) {
+    exec_time = next;
+  } else {
+    out.frozen = true;
+  }
+  out.has_lookahead = true;
+  out.lookahead = positionAt(traj, std::min(duration, exec_time + std::max(0.0, params.time_forward)));
 
   const Eigen::Vector3d pos_now = positionAt(traj, exec_time);
-  const Eigen::Vector3d vel_des = velocityAt(traj, exec_time);
+  const Eigen::Vector3d vel_des = exec_time < duration ?
+    velocityAt(traj, exec_time) : Eigen::Vector3d::Zero();
   const Eigen::Vector2d err(
     pos_now.x() - pose.x, pos_now.y() - pose.y);
 
@@ -192,15 +353,29 @@ ControlOutput computeControl(
   // World -> body.
   const double c = std::cos(pose.yaw);
   const double s = std::sin(pose.yaw);
+  if (params.scan_forward_tracking) {
+    const double error = yawToPoint(out.lookahead, drive_yaw_err);
+    const Eigen::Vector2d offset = out.lookahead.head<2>() - robot;
+    out.heading_error = error;
+    // Never keep translating if the new lookahead crossed the rotate threshold.
+    if (std::abs(error) > enter) {
+      out.mode = ControlMode::Rotate;
+      out.frozen = true;
+      if (state) state->aligning = true;
+      out.cmd.wz = std::clamp(params.kp_yaw * error, -params.max_vyaw, params.max_vyaw);
+    } else {
+      out.cmd.vx = std::clamp(c * vel.x() + s * vel.y(), 0.0, params.max_vx) *
+        std::max(0.0, std::cos(error));
+      out.cmd.wz = std::clamp(2.0 * out.cmd.vx * std::sin(error) /
+        std::max(0.25, offset.norm()), -params.max_vyaw, params.max_vyaw);
+    }
+    return out;
+  }
   out.cmd.vx = std::clamp(c * vel.x() + s * vel.y(), -params.max_vx, params.max_vx);
   out.cmd.vy = std::clamp(-s * vel.x() + c * vel.y(), -params.max_vy, params.max_vy);
-  out.cmd.wz = std::clamp(
-    params.kp_yaw * yaw_err, -params.max_vyaw, params.max_vyaw);
-
-  // The look-ahead used exec_time before advancing; recompute for the new time
-  // so heading and translation stay consistent within one tick.
-  const double yaw_des2 = desiredYaw(
-    traj, exec_time, pos_now, params.time_forward, pose.yaw);
+  const double yaw_des2 = exec_time >= duration ?
+    (err.norm() >= params.finish_dist ? std::atan2(err.y(), err.x()) : pose.yaw) :
+    desiredYaw(traj, exec_time, pos_now, params.time_forward, pose.yaw);
   out.cmd.wz = std::clamp(
     params.kp_yaw * normalizeAngle(yaw_des2 - pose.yaw),
     -params.max_vyaw, params.max_vyaw);

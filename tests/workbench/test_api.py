@@ -87,6 +87,11 @@ def build(now=None, runtime=None, ros=None, with_pcd=False, allow_process=True):
     project = store.create("测试项目")
     if with_pcd:
         (project.bundle_dir / "localization.pcd").write_bytes(b"x")
+        (project.bundle_dir / "bundle.json").write_text('{"robot_radius": 0.42}')
+        nav = project.bundle_dir / "navigation"
+        nav.mkdir()
+        for name in ("meta.yaml", "octomap_msg.npz", "layers.npz"):
+            (nav / name).touch()
         project.mark_stage("bundle")
 
     context = TaskContext(runtime=runtime or FakeRuntime(), ros=ros or FakeRos())
@@ -305,11 +310,15 @@ class ProjectPcdApiTests(unittest.TestCase):
 
     def test_auto_picks_current_stage(self):
         (self.project.raw_dir / "scans.pcd").write_bytes(b"raw-data")
-        (self.project.bundle_dir / "localization.pcd").write_bytes(b"bundle-data")
-        self.project.mark_stage("bundle")
+        prepared = self.project.prepared_dir / "renamed.pcd"
+        prepared.write_bytes(b"prepared-data")
+        self.project.mark_stage("prepared")
         response = self.api.project_pcd(self.name, "auto")
         self.assertEqual(response.status, 200)
-        self.assertEqual(response.binary, b"bundle-data")
+        self.assertEqual(response.binary, b"prepared-data")
+        prepared.unlink()
+        self.assertEqual(self.api.project_pcd(self.name, "auto").binary, b"raw-data")
+        self.assertEqual(self.api.status().payload["projects"][0]["stage"], "raw")
 
 
 class LayersApiTests(unittest.TestCase):
@@ -326,6 +335,7 @@ class LayersApiTests(unittest.TestCase):
         self.assertEqual(self.api.layers("不存在").status, 404)
 
     def test_no_layers_file(self):
+        (self.project.bundle_dir / "navigation" / "layers.npz").unlink()
         response = self.api.layers(self.name)
         self.assertEqual(response.status, 400)
         self.assertIn("规划层", response.payload["error"])

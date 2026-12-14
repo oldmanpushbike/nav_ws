@@ -44,7 +44,7 @@ def propose(path):
     return sorted(candidates, key=lambda c: c['height'])
 
 
-def level(source, candidate, maps):
+def level(source, candidate, maps, *, output_dir=None):
     plane = np.asarray(candidate['plane'])
     rotation, _ = Rotation.align_vectors([[0, 0, 1]], [plane[:3]])
     transform = np.eye(4)
@@ -52,8 +52,8 @@ def level(source, candidate, maps):
     transform[2, 3] = plane[3]
     cloud = load(source)
     cloud.transform(transform)
-    out = maps / datetime.now().strftime('leveled_%Y%m%d_%H%M%S_%f')
-    out.mkdir(parents=True)
+    out = Path(output_dir) if output_dir is not None else maps / datetime.now().strftime('leveled_%Y%m%d_%H%M%S_%f')
+    out.mkdir(parents=True, exist_ok=output_dir is not None)
     if not o3d.io.write_point_cloud(str(out/'localization.pcd'), cloud):
         raise RuntimeError('找平 PCD 写入失败')
     (out/'processing.json').write_text(json.dumps(dict(source=str(source),

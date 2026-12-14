@@ -9,7 +9,7 @@
     <meta name="theme-color" content="#f5f5f7" />
     <meta name="description" content="Go2-W 简洁导航工作台交互演示" />
     <title>Go2-W 工作台</title>
-    <link rel="stylesheet" href="style.css?v=4" />
+    <link rel="stylesheet" href="style.css?v=10" />
   </head>
   <body>
     <a class="skip" href="#main">跳到工作区</a
@@ -177,20 +177,29 @@
             role="group"
             aria-label="选择目的地"
           >
-            <!-- 地图选点后的坐标（隐藏，供计划逻辑读取） -->
-            <input type="hidden" id="goal-x" value="0" />
-            <input type="hidden" id="goal-y" value="0" />
             <!-- 目的地由点位列表动态生成 -->
             <p class="empty-hint" id="places-empty">
               还没有点位。可在「定位」卡片里把常用位置存为点位。
             </p>
             <button class="list-action" id="pick-goal">
-              <svg class="icon" aria-hidden="true"><use href="#cross" /></svg
-              >在地图上选点
+              <svg class="icon" aria-hidden="true"><use href="#cross" /></svg>
+              <span>在地图上选点</span>
             </button>
           </div>
           </div><!-- /nav-gated -->
           <div class="navigation-action">
+            <label class="setting-row grouped scan-preview-option" id="scan-preview-option">
+              <span>SCAN 避障预览（不行走）</span>
+              <input class="switch" type="checkbox" role="switch" id="scan-preview-mode" />
+            </label>
+            <label class="setting-row grouped scan-preview-option" id="avoidance-option" hidden>
+              <span class="avoidance-copy">
+                <span>实时避障</span>
+                <small id="avoidance-hint">使用 SCAN 局部避障</small>
+              </span>
+              <input class="switch" type="checkbox" role="switch" id="avoidance-enabled"
+                     aria-label="实时避障" aria-describedby="avoidance-hint" checked />
+            </label>
             <div class="journey">
               <strong id="trip-distance">尚未规划</strong
               ><span id="trip-time"></span>
@@ -265,6 +274,16 @@
             <p class="preview-info" id="preview-info">尚未加载</p>
           </div>
 
+          <label class="setting-row grouped" id="mapping-voxel-row" for="mapping-voxel" hidden>
+            <span>预处理体素尺寸</span>
+            <select id="mapping-voxel">
+              <option value="0.05" selected>5 cm（默认）</option>
+              <option value="0.08">8 cm</option>
+              <option value="0.10">10 cm</option>
+              <option value="0.15">15 cm</option>
+              <option value="0.20">20 cm</option>
+            </select>
+          </label>
           <button class="primary" id="mapping-action">
             <svg class="icon" aria-hidden="true"><use href="#map" /></svg
             >开始建图</button
@@ -313,6 +332,7 @@
               ><button data-view="live" aria-pressed="false" data-for="map"
                       hidden>实时</button>
             </div>
+            <div class="map-preview-actions">
             <button
               class="floating-button"
               id="layers-button"
@@ -322,6 +342,7 @@
             >
               <svg class="icon" aria-hidden="true"><use href="#layers" /></svg>
             </button>
+            </div>
           </div>
           <div class="map-fullscreen-hud" aria-hidden="true">
             <span>定位 <b id="hud-localization">未通过</b></span>
@@ -361,16 +382,17 @@
                 ×
               </button>
             </div>
+            <div id="scan-grid-controls" hidden>
+              <div class="popover-subtitle">SCAN 实时避障 · 栅格</div>
+              <label><span class="layer-key"><i class="layer-dot" style="background:#c0cad5"></i>实时扫描</span><input class="switch" type="checkbox" id="show-scan" checked /></label>
+              <label><span class="layer-key"><i class="layer-dot" style="background:#ffa500"></i>实时占据</span><input class="switch" type="checkbox" id="show-scan-occupied" checked /></label>
+              <label><span class="layer-key"><i class="layer-dot" style="background:#ff5265"></i>膨胀占据</span><input class="switch" type="checkbox" id="show-scan-inflated" /></label>
+              <label><span class="layer-key"><i class="layer-dot" style="background:#22d3ee"></i>局部轨迹和蓝球</span><input class="switch" type="checkbox" id="show-scan-path" checked /></label>
+              <p id="scan-grid-note" class="scan-grid-note" aria-live="polite"></p>
+            </div>
             <label
-              ><span>实时扫描</span
-              ><input
-                class="switch"
-                type="checkbox"
-                id="show-scan"
-                checked /></label
-            ><label
-              ><span>行走轨迹</span
-              ><input class="switch" type="checkbox" id="show-trail" /></label
+              ><span>全局路径</span
+              ><input class="switch" type="checkbox" id="show-trail" checked /></label
             >
             <div class="popover-subtitle">规划层</div>
             <label
@@ -390,62 +412,12 @@
               ><input class="switch" type="checkbox" id="layer-occupied" checked
             /></label>
           </div>
-          <aside class="local-view grouped" id="local-view" hidden>
-            <div class="local-title">
-              局部避障<button
-                class="icon-button"
-                id="local-close"
-                aria-label="关闭局部避障视图"
-              >
-                ×
-              </button>
-            </div>
-            <svg
-              viewBox="0 0 240 146"
-              role="img"
-              aria-label="局部轨迹绕过障碍的示意图"
-            >
-              <defs>
-                <pattern
-                  id="local-grid"
-                  width="16"
-                  height="16"
-                  patternUnits="userSpaceOnUse"
-                >
-                  <path
-                    d="M16 0H0v16"
-                    fill="none"
-                    stroke="#dce2dc"
-                    stroke-width=".6"
-                  />
-                </pattern>
-              </defs>
-              <rect width="240" height="146" fill="url(#local-grid)" />
-              <g fill="#9da89c">
-                <rect x="40" y="26" width="33" height="53" rx="2" />
-                <rect x="158" y="52" width="39" height="34" rx="2" />
-                <rect x="95" y="19" width="21" height="21" rx="2" />
-              </g>
-              <g fill="none" stroke="#afbaac" stroke-dasharray="3 3">
-                <rect x="33" y="19" width="47" height="67" rx="4" />
-                <rect x="151" y="45" width="53" height="48" rx="4" />
-              </g>
-              <path
-                d="M120 128C98 93 104 66 127 49S147 26 147 14"
-                fill="none"
-                stroke="#4b7258"
-                stroke-width="2.5"
-              />
-              <path d="m120 117 6 14h-12Z" fill="#253832" />
-              <circle cx="147" cy="14" r="4" fill="#c37b50" />
-            </svg>
-          </aside>
           <div class="map-status">
             <i class="status-dot"></i><span id="motion-status">准备就绪</span
             >
           </div>
           <div class="pick-notice" id="pick-notice" hidden>
-            <span id="pick-notice-text">轻点地图，选择目的地</span
+            <span id="pick-notice-text">按下定位置，拖动定朝向</span
             ><button id="finish-pick" hidden>完成</button
             ><button id="cancel-pick">取消</button>
           </div>
@@ -537,10 +509,7 @@
           ><svg class="icon" aria-hidden="true"><use href="#route" /></svg
         ></span>
         <h2>前往 <span id="confirm-goal">目的地</span>？</h2>
-        <p>
-          机器人将开始沿规划路径行走。<br />
-          随时可以点「停止导航」，但请保持急停在手。
-        </p>
+        <p id="confirm-motion-note">机器人将沿规划路径行走，请保持实体急停可用。</p>
       </div>
       <div class="dialog-buttons">
         <button class="secondary" data-close="confirm-dialog">取消</button
@@ -573,6 +542,6 @@
     </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <script src="vendor/roslib.min.js"></script>
-    <script type="module" src="app.js?v=47"></script>
+    <script type="module" src="app.js?v=65"></script>
   </body>
 </html>

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,11 +52,13 @@ public:
     // ---- parameters ----
     map_frame_ = declare_parameter<std::string>("map_frame", "map");
     base_frame_ = declare_parameter<std::string>("base_frame", "base_link");
+    odom_frame_ = declare_parameter<std::string>("tracking_odom_frame", "");
     control_rate_ = declare_parameter<double>("control_rate", 20.0);
 
     params_.time_forward = declare_parameter<double>("time_forward", 0.8);
     params_.heading_error_threshold =
       declare_parameter<double>("heading_error_threshold", 0.8);
+    params_.heading_resume_threshold = declare_parameter<double>("heading_resume_threshold", 0.45);
     params_.kp_pos = declare_parameter<double>("kp_pos", 0.8);
     params_.kp_yaw = declare_parameter<double>("kp_yaw", 1.5);
     params_.max_vx = declare_parameter<double>("max_vx", 0.35);
@@ -63,15 +66,27 @@ public:
     params_.max_vyaw = declare_parameter<double>("max_vyaw", 0.6);
     params_.finish_dist = declare_parameter<double>("finish_dist", 0.15);
     params_.goal_yaw_tolerance = declare_parameter<double>("goal_yaw_tolerance", 0.15);
+    params_.direct_line_tracking = declare_parameter<bool>("direct_line_tracking", false);
+    params_.scan_forward_tracking = declare_parameter<bool>("scan_forward_tracking", false);
+    params_.line_lookahead_m = declare_parameter<double>("line_lookahead_m", 0.55);
+    params_.line_max_error_m = declare_parameter<double>("line_max_error_m", 0.40);
+    trace_tracking_ = declare_parameter<bool>("trace_tracking", false);
 
     smooth_enabled_ = declare_parameter<bool>("smooth_cmd_vel", true);
     max_lin_accel_ = declare_parameter<double>("max_lin_accel", 0.6);
     max_ang_accel_ = declare_parameter<double>("max_ang_accel", 1.5);
     filter_alpha_ = declare_parameter<double>("cmd_filter_alpha", 0.35);
     manual_timeout_ = declare_parameter<double>("manual_timeout", 0.5);
+    allow_manual_override_ = declare_parameter<bool>("allow_manual_override", true);
     require_localization_ = declare_parameter<bool>("require_localization", false);
+    localization_timeout_ = declare_parameter<double>("localization_timeout", 1.5);
     require_bridge_enabled_ = declare_parameter<bool>("require_bridge_enabled", false);
     trajectory_timeout_ = declare_parameter<double>("trajectory_timeout", 3.0);
+    allow_retained_path_ = declare_parameter<bool>("allow_retained_path", false);
+    preview_only_ = declare_parameter<bool>("preview_only", false);
+    if (declare_parameter<bool>("scan_execution_feedback", false)) {
+      scan_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("/planning/go2_execution_frozen", 10);
+    }
 
     // ---- TF ----
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
@@ -136,6 +151,18 @@ private:
   {
     Trajectory traj;
     traj.points.reserve(msg->points.size());
+    if (msg->header.frame_id != map_frame_) {
+      RCLCPP_WARN(get_logger(), "trajectory is not in the tracking frame, ignoring");
+      return;
+    }
+    if (msg->points.empty() && msg->times.empty()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      has_traj_ = false;
+      retained_path_ = false;
+      tracking_state_ = TrackingState{};
+      trace_has_pose_ = false;
+      return;
+    }
     if (msg->points.size() != msg->times.size()) {
       RCLCPP_WARN(get_logger(), "trajectory points/times size mismatch, ignoring");
       return;
@@ -149,6 +176,7 @@ private:
       traj.points.push_back(p);
     }
     traj.goal_yaw = msg->goal_yaw;
+    traj.final_segment = msg->source != 2 || std::isfinite(msg->goal_yaw);
     traj.cruise_speed = msg->cruise_speed;
     traj.traj_id = msg->traj_id;
     if (!traj.valid()) {
@@ -160,16 +188,21 @@ private:
     std::lock_guard<std::mutex> lock(mutex_);
     traj_ = traj;
     has_traj_ = true;
+    corridor_fault_ = false;
+    trace_has_pose_ = false;
+    if (params_.direct_line_tracking) tracking_state_ = TrackingState{};
+    retained_path_ = allow_retained_path_ && msg->source == 1;
     traj_received_ = now();
-    // Continue from the closest point instead of restarting at t=0, otherwise
-    // the target jumps backwards and the robot spins in place on every replan.
+    // SCAN plans from current odometry. Join near the beginning so a later
+    // segment passing close to the robot cannot skip the intervening detour.
     Pose2D pose;
     if (lookupPoseLocked(pose)) {
-      exec_time_ = closestTime(traj_, pose);
+      exec_time_ = (msg->source == 2 || retained_path_) ?
+        closestTime(traj_, pose, 0.6) : closestTime(traj_, pose);
     } else {
       exec_time_ = 0.0;
     }
-    smoothed_ = Twist{};
+    // Keep command filter state across replans to avoid a periodic speed dip.
     RCLCPP_INFO(
       get_logger(), "trajectory %ld accepted: %zu pts, %.2fs, resume at t=%.2fs",
       static_cast<long>(msg->traj_id), traj.points.size(), traj.duration(), exec_time_);
@@ -190,16 +223,39 @@ private:
     }
     const std::string frame = base_frame_.empty() ? "base_link" : base_frame_;
     try {
-      const auto tf = tf_buffer_->lookupTransform(
-        map_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(0.05));
-      pose.x = tf.transform.translation.x;
-      pose.y = tf.transform.translation.y;
-      pose.yaw = std::atan2(
-        2.0 * (tf.transform.rotation.w * tf.transform.rotation.z +
-        tf.transform.rotation.x * tf.transform.rotation.y),
-        1.0 - 2.0 * (tf.transform.rotation.y * tf.transform.rotation.y +
-        tf.transform.rotation.z * tf.transform.rotation.z));
-      return true;
+      const auto toEigen = [](const auto & message) {
+        const auto & t = message.transform.translation;
+        const auto & q = message.transform.rotation;
+        Eigen::Isometry3d result = Eigen::Isometry3d::Identity();
+        const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+        if (!rotation.coeffs().allFinite() || rotation.norm() < 1e-6) {
+          throw std::runtime_error("invalid pose quaternion");
+        }
+        result.linear() = rotation.normalized().toRotationMatrix();
+        result.translation() = Eigen::Vector3d(t.x, t.y, t.z);
+        return result;
+      };
+      Eigen::Isometry3d map_base;
+      if (odom_frame_.empty()) {
+        map_base = toEigen(tf_buffer_->lookupTransform(
+          map_frame_, frame, tf2::TimePointZero, tf2::durationFromSec(0.05)));
+      } else {
+        // A single latest TF lookup uses the latest *common* time for the chain,
+        // so the slow ICP transform freezes the otherwise fast body odometry.
+        const auto map_odom = tf_buffer_->lookupTransform(map_frame_, odom_frame_, tf2::TimePointZero);
+        const auto odom_base = tf_buffer_->lookupTransform(odom_frame_, frame, tf2::TimePointZero);
+        const auto stamp = now();
+        const double odom_age = (stamp - rclcpp::Time(odom_base.header.stamp)).seconds();
+        const double loc_age = (stamp - rclcpp::Time(map_odom.header.stamp)).seconds();
+        if (odom_age < -0.05 || odom_age > 0.30 || loc_age < -0.05 || loc_age > 2.5) {
+          return false;
+        }
+        map_base = toEigen(map_odom) * toEigen(odom_base);
+      }
+      pose.x = map_base.translation().x();
+      pose.y = map_base.translation().y();
+      pose.yaw = std::atan2(map_base.linear()(1, 0), map_base.linear()(0, 0));
+      return std::isfinite(pose.x) && std::isfinite(pose.y) && std::isfinite(pose.yaw);
     } catch (const tf2::TransformException &) {
       return false;
     }
@@ -211,7 +267,7 @@ private:
       return true;
     }
     const double age = (now() - localization_received_).seconds();
-    return localization_valid_ && age < 1.5;
+    return localization_valid_ && age >= 0.0 && age < localization_timeout_;
   }
 
   bool bridgeOkLocked() const
@@ -234,6 +290,9 @@ private:
       out = smoothCommand(twist, smoothed_, dt, max_lin_accel_, max_ang_accel_, filter_alpha_);
     }
     smoothed_ = out;
+    if (!smooth) {
+      tracking_state_.aligning = false;
+    }
 
     geometry_msgs::msg::Twist msg;
     msg.linear.x = out.vx;
@@ -242,12 +301,48 @@ private:
     cmd_pub_->publish(msg);
   }
 
-  void publishStatus(const std::string & mode, double vx, double wz, const std::string & reason)
+  void publishStatus(const std::string & mode, double vx, double wz, const std::string & reason,
+    bool scan_frozen = true, const ControlOutput * tracking = nullptr)
   {
+    if (scan_frozen_pub_) {
+      std_msgs::msg::Bool frozen;
+      frozen.data = scan_frozen;
+      scan_frozen_pub_->publish(frozen);
+    }
     std_msgs::msg::String msg;
     msg.data = "{\"mode\":\"" + mode + "\",\"vx\":" + std::to_string(vx) +
-      ",\"wz\":" + std::to_string(wz) + ",\"reason\":\"" + reason + "\"}";
+      ",\"wz\":" + std::to_string(wz) + ",\"reason\":\"" + reason + "\"";
+    if (tracking && tracking->has_lookahead && tracking->lookahead.allFinite()) {
+      const auto & p = tracking->lookahead;
+      msg.data += ",\"lookahead\":{\"frame_id\":\"" + map_frame_ + "\",\"traj_id\":" +
+        std::to_string(traj_.traj_id) + ",\"x\":" + std::to_string(p.x()) +
+        ",\"y\":" + std::to_string(p.y()) + ",\"z\":" + std::to_string(p.z()) + "}";
+      msg.data += ",\"vy\":" + std::to_string(smoothed_.vy) +
+        ",\"heading_error\":" + std::to_string(tracking->heading_error);
+    }
+    msg.data += "}";
     status_pub_->publish(msg);
+  }
+
+  void traceTracking(const Pose2D & pose, const ControlOutput & output,
+    const char * mode, const rclcpp::Time & stamp)
+  {
+    if (!trace_tracking_) return;
+    const double elapsed = trace_has_pose_ ? (stamp - trace_stamp_).seconds() : 0.0;
+    if (trace_has_pose_ && elapsed >= 0.0 && elapsed < 0.095) return;
+    const double yaw_rate = elapsed >= 0.095 && elapsed <= 0.35 ?
+      normalizeAngle(pose.yaw - trace_yaw_) / elapsed : std::numeric_limits<double>::quiet_NaN();
+    trace_has_pose_ = true;
+    trace_stamp_ = stamp;
+    trace_yaw_ = pose.yaw;
+    RCLCPP_INFO(get_logger(),
+      "Tracking trace: traj=%ld mode=%s pose=(%.3f,%.3f,%.3f) yaw_rate=%.3f "
+      "cross_or_pos_err=%.3f heading_err=%.3f target_valid=%d target=(%.3f,%.3f) "
+      "raw=(%.3f,%.3f,%.3f) sent=(%.3f,%.3f,%.3f)",
+      static_cast<long>(traj_.traj_id), mode, pose.x, pose.y, pose.yaw, yaw_rate,
+      output.position_error, output.heading_error, static_cast<int>(output.has_lookahead),
+      output.lookahead.x(), output.lookahead.y(), output.cmd.vx, output.cmd.vy, output.cmd.wz,
+      smoothed_.vx, smoothed_.vy, smoothed_.wz);
   }
 
   // ---------------------------------------------------------------------- tick
@@ -257,6 +352,7 @@ private:
       onTimerImpl();
     } catch (const std::exception & ex) {
       publishTwist(Twist{}, false);
+      publishStatus("blocked", 0.0, 0.0, "control loop exception");
       RCLCPP_ERROR(get_logger(), "control loop exception: %s", ex.what());
     }
   }
@@ -265,9 +361,15 @@ private:
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto stamp = now();
+    if (preview_only_) {
+      // No drive command, even if a bridge is already enabled by another client.
+      publishTwist(Twist{}, false);
+      publishStatus("blocked", 0.0, 0.0, "SCAN preview only");
+      return;
+    }
 
     // ① Manual override has absolute priority.
-    if ((stamp - manual_received_).seconds() < manual_timeout_) {
+    if (allow_manual_override_ && (stamp - manual_received_).seconds() < manual_timeout_) {
       const bool nonzero = std::abs(manual_cmd_.linear.x) > 1e-6 ||
         std::abs(manual_cmd_.linear.y) > 1e-6 ||
         std::abs(manual_cmd_.angular.z) > 1e-6;
@@ -291,8 +393,13 @@ private:
       return;
     }
 
-    // ③ Trajectory freshness.
-    if (!has_traj_ || (stamp - traj_received_).seconds() > trajectory_timeout_) {
+    // ③ Trajectory freshness and corridor fault (latched until a new plan).
+    if (corridor_fault_) {
+      publishTwist(Twist{}, false);
+      publishStatus("blocked", 0.0, 0.0, "tracking corridor exceeded");
+      return;
+    }
+    if (!has_traj_ || (!retained_path_ && (stamp - traj_received_).seconds() > trajectory_timeout_)) {
       publishTwist(Twist{}, false);
       publishStatus("idle", 0.0, 0.0, has_traj_ ? "trajectory stale" : "no trajectory");
       return;
@@ -315,22 +422,41 @@ private:
     }
 
     const auto dt = std::max(0.0, (stamp - last_tick_).seconds());
-    const auto out = computeControl(traj_, pose, exec_time_, dt, params, false);
+    const auto out = computeControl(traj_, pose, exec_time_, dt, params, false, &tracking_state_);
 
     const char * mode_name = "track";
+    const char * reason = "";
     switch (out.mode) {
       case ControlMode::Idle: mode_name = "idle"; break;
       case ControlMode::Rotate: mode_name = "rotate"; break;
       case ControlMode::Track: mode_name = "track"; break;
+      case ControlMode::WaitingForSegment: mode_name = "waiting_segment"; break;
+      case ControlMode::OffPath:
+        corridor_fault_ = true;
+        mode_name = "blocked";
+        reason = "tracking corridor exceeded";
+        break;
       case ControlMode::Finished: mode_name = "finished"; break;
     }
-    publishTwist(out.cmd, out.mode == ControlMode::Track);
-    publishStatus(mode_name, out.cmd.vx, out.cmd.wz, "");
+    if ((params_.direct_line_tracking || params_.scan_forward_tracking) &&
+      smoothed_.wz * out.cmd.wz <= 0.0)
+    {
+      // Do not carry angular velocity from the previous steering direction.
+      smoothed_.wz = 0.0;
+    }
+    if (out.mode == ControlMode::Rotate) {
+      // Stop translating immediately; ramp only the yaw command.
+      smoothed_.vx = smoothed_.vy = 0.0;
+    }
+    publishTwist(out.cmd, out.mode == ControlMode::Track || out.mode == ControlMode::Rotate);
+    publishStatus(mode_name, smoothed_.vx, smoothed_.wz, reason, out.frozen, &out);
+    traceTracking(pose, out, mode_name, stamp);
   }
 
   // ---------------------------------------------------------------- members
   std::string map_frame_;
   std::string base_frame_;
+  std::string odom_frame_;
   double control_rate_ {20.0};
   ControlParams params_;
 
@@ -339,13 +465,24 @@ private:
   double max_ang_accel_ {1.5};
   double filter_alpha_ {0.35};
   double manual_timeout_ {0.5};
+  bool allow_manual_override_ {true};
   bool require_localization_ {false};
+  double localization_timeout_ {1.5};
   bool require_bridge_enabled_ {false};
   double trajectory_timeout_ {3.0};
+  bool allow_retained_path_ {false};
+  bool retained_path_ {false};
+  bool corridor_fault_ {false};
+  bool trace_tracking_ {false};
+  bool trace_has_pose_ {false};
+  double trace_yaw_ {0.0};
+  rclcpp::Time trace_stamp_ {0, 0, RCL_ROS_TIME};
+  bool preview_only_ {false};
 
   Trajectory traj_;
   bool has_traj_ {false};
   double exec_time_ {0.0};
+  TrackingState tracking_state_;
   rclcpp::Time traj_received_ {0, 0, RCL_ROS_TIME};
 
   Twist smoothed_{};
@@ -367,6 +504,7 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr scan_frozen_pub_;
   rclcpp::Subscription<go2w_nav_msgs::msg::TimedTrajectory>::SharedPtr traj_sub_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr manual_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr loc_sub_;

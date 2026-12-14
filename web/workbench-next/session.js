@@ -19,7 +19,7 @@ export function reconcileSession(previous, snapshot) {
     localized: activeLoc && loc.state === 'ready' && Boolean(snapshot.localization?.accepted),
     locStarted: activeLoc || Boolean(loc.started) || session.transition === 'localize',
     prepared: activeNav,
-    running: activeNav && ['moving', 'requested', 'unknown'].includes(execution),
+    running: activeNav && ['moving', 'requested', 'waiting_segment', 'unknown'].includes(execution),
     phase: execution === 'finished' ? 'arrived' : 'idle',
     pathReady: activeNav && Boolean(nav.readiness?.ready) && execution !== 'unknown' && !ending && !failed,
     ending, failed, shutdown,

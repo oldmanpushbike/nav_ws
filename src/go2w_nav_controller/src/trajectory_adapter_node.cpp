@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -51,14 +52,11 @@ public:
     pub_ = create_publisher<go2w_nav_msgs::msg::TimedTrajectory>(
       output_topic_, rclcpp::QoS(1).transient_local().reliable());
 
-    if (source_ == "path") {
-      // jie_path_node publishes /planned_path as TRANSIENT_LOCAL (latched),
-      // while test tools and some planners use VOLATILE. A VOLATILE subscriber
-      // is compatible with both publishers, so use that here.
-      path_sub_ = create_subscription<nav_msgs::msg::Path>(
-        path_topic_, 10,
-        [this](const nav_msgs::msg::Path::SharedPtr msg) {onPath(msg);});
-    } else {
+    // In SCAN mode the global path supplies the terminal pose, not a drive trajectory.
+    path_sub_ = create_subscription<nav_msgs::msg::Path>(
+      path_topic_, 10,
+      [this](const nav_msgs::msg::Path::SharedPtr msg) {onPath(msg);});
+    if (source_ == "bspline") {
 #ifdef HAVE_SCAN_BSPLINE
       bspline_sub_ = create_subscription<scan_planner_msgs::msg::Bspline>(
         bspline_topic_, 10,
@@ -91,10 +89,39 @@ private:
       msg.times.empty() ? 0.0 : msg.times.back());
   }
 
+  void clearTrajectory(int source, const std::string & frame)
+  {
+    go2w_nav_msgs::msg::TimedTrajectory clear;
+    clear.header.frame_id = frame;
+    clear.header.stamp = now();
+    clear.source = source;
+    clear.traj_id = ++traj_id_;
+    clear.goal_yaw = std::numeric_limits<double>::quiet_NaN();
+    pub_->publish(clear);
+  }
+
   // ------------------------------------------------------- global A* polyline
   void onPath(const nav_msgs::msg::Path::SharedPtr msg)
   {
-    if (!msg || msg->poses.empty()) {
+    if (!msg) {
+      return;
+    }
+    const auto frame = msg->header.frame_id.empty() ? "map" : msg->header.frame_id;
+    if (source_ == "bspline") {
+      const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
+      if (stamp < reference_stamp_) {
+        return;
+      }
+      reference_stamp_ = stamp;
+      have_reference_ = msg->poses.size() >= 2 && frame == "map";
+      if (have_reference_) {
+        reference_goal_ = msg->poses.back().pose;
+      }
+      clearTrajectory(2, "map");
+      return;
+    }
+    if (msg->poses.size() < 2) {
+      clearTrajectory(1, frame);
       return;
     }
     auto traj = fromPath(*msg, cruise_speed_, min_spacing_);
@@ -113,8 +140,22 @@ private:
   // -------------------------------------------------------- SCAN B-spline
   void onBspline(const scan_planner_msgs::msg::Bspline::SharedPtr msg)
   {
-    if (!msg || msg->pos_pts.empty() || msg->knots.empty() || msg->order <= 0) {
-      RCLCPP_WARN(get_logger(), "invalid B-spline, ignored");
+    if (!msg || !have_reference_ ||
+      rclcpp::Time(msg->start_time).nanoseconds() < reference_stamp_)
+    {
+      return;
+    }
+    const auto order = static_cast<std::size_t>(msg->order);
+    if (msg->order <= 0 || order >= msg->pos_pts.size() ||
+      msg->knots.size() != msg->pos_pts.size() + order + 1 ||
+      !std::is_sorted(msg->knots.begin(), msg->knots.end()) ||
+      !std::all_of(msg->knots.begin(), msg->knots.end(), [](double v) {return std::isfinite(v);}) ||
+      !std::all_of(msg->pos_pts.begin(), msg->pos_pts.end(), [](const auto & p) {
+        return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+      }))
+    {
+      RCLCPP_WARN(get_logger(), "invalid B-spline, clearing the drive trajectory");
+      clearTrajectory(2, "map");
       return;
     }
     Eigen::MatrixXd points(3, msg->pos_pts.size());
@@ -126,9 +167,13 @@ private:
     for (std::size_t i = 0; i < msg->knots.size(); ++i) {
       knots(static_cast<Eigen::Index>(i)) = msg->knots[i];
     }
-    UniformBspline spline(points, msg->order, 0.1);
+    scan_planner::UniformBspline spline(points, msg->order, 0.1);
     spline.setKnot(knots);
     const double duration = spline.getTimeSum();
+    if (!std::isfinite(duration) || duration <= 0.0 || duration > 120.0) {
+      clearTrajectory(2, "map");
+      return;
+    }
 
     go2w_nav_msgs::msg::TimedTrajectory out;
     out.header.frame_id = "map";
@@ -136,21 +181,34 @@ private:
     out.source = 2;   // SCAN B-spline
 
     const double dt = std::max(0.02, sample_dt_);
-    std::vector<Eigen::Vector3d> sampled;
-    for (double t = 0.0; t <= duration + 1e-9; t += dt) {
-      sampled.push_back(spline.evaluateDeBoorT(std::min(t, duration)));
+    const auto sample = [&](double t) {
+      const auto xyz = spline.evaluateDeBoorT(t);
+      geometry_msgs::msg::Point p;
+      p.x = xyz.x();
+      p.y = xyz.y();
+      p.z = xyz.z();
+      out.points.push_back(p);
+      out.times.push_back(t);
+    };
+    for (double t = 0.0; t < duration - 1e-9; t += dt) {
+      sample(t);
     }
-    if (sampled.empty()) {
+    sample(duration);
+    const auto & first = out.points.front();
+    if (std::none_of(out.points.begin(), out.points.end(), [&](const auto & p) {
+        return std::hypot(p.x - first.x, p.y - first.y) > 0.01;
+      }))
+    {
+      // SCAN can publish a stationary stop spline. Never chase its origin.
+      clearTrajectory(2, "map");
       return;
     }
-    // Resample with constant time spacing (we already have uniform t).
-    for (std::size_t i = 0; i < sampled.size(); ++i) {
-      geometry_msgs::msg::Point p;
-      p.x = sampled[i].x();
-      p.y = sampled[i].y();
-      p.z = sampled[i].z();
-      out.points.push_back(p);
-      out.times.push_back(std::min(duration, static_cast<double>(i) * dt));
+    out.goal_yaw = std::numeric_limits<double>::quiet_NaN();
+    const auto & end = out.points.back();
+    if (std::hypot(end.x - reference_goal_.position.x, end.y - reference_goal_.position.y) < 0.08) {
+      const auto & q = reference_goal_.orientation;
+      out.goal_yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z));
     }
     publish(out);
   }
@@ -168,6 +226,9 @@ private:
   double min_spacing_ {0.05};
   double sample_dt_ {0.1};
   int64_t traj_id_ {0};
+  int64_t reference_stamp_ {0};
+  bool have_reference_ {false};
+  geometry_msgs::msg::Pose reference_goal_;
 
   rclcpp::Publisher<go2w_nav_msgs::msg::TimedTrajectory>::SharedPtr pub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
